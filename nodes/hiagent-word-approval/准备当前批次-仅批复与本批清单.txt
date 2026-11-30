@@ -1,0 +1,165 @@
+"""HiAgent「准备当前批次」完整替换代码。
+输入 state、value，兼容可选 input。输出 request 绑定 Word 模型用户提示词。
+request 仅包含结构化批复和本批清单。批复对象由上游在不使用 CP 业务事实的条件下建立。
+原始 state 原样透传，供后续校验和元数据补齐使用。
+"""
+
+import json
+from copy import deepcopy
+
+
+def _load_json(value, label):
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except ValueError as error:
+            raise ValueError(label + "不是有效 JSON") from error
+    return deepcopy(value)
+
+
+def _object(value, label):
+    result = _load_json(value, label)
+    if not isinstance(result, dict):
+        raise ValueError(label + "必须是对象")
+    return result
+
+
+def _model_rule(rule):
+    cells = rule.get("cells")
+    if not isinstance(cells, list):
+        cells = []
+
+    def field(name, position):
+        if name in rule and rule[name] is not None:
+            return deepcopy(rule[name])
+        return deepcopy(cells[position]) if position < len(cells) else ""
+
+    # 显式选择适用性判断所需字段，制度内容保存在原 state 中。
+    return {
+        "ruleKey": rule["ruleKey"],
+        "kind": rule["kind"],
+        "categoryPath": [group["title"] for group in rule.get("groups", [])],
+        "materialName": field("materialName", 1),
+        "provisionRequirement": field("provisionRequirement", 2),
+        "applicabilityAndRequirements": field("applicabilityAndRequirements", 3),
+    }
+
+
+def _model_product(product):
+    row = {"productName": product.get("extractedProductName") or product["productName"]}
+    for key in ("creditRecords", "approvalDecisions"):
+        if product.get(key):
+            row[key] = product[key]
+    source = product.get("source")
+    if source and source != row["productName"] and source not in row.get("approvalDecisions", ""):
+        row["source"] = source
+    return row
+
+
+def _model_fact(fact):
+    row = {"name": fact["name"], "value": fact["value"]}
+    if fact.get("subject"):
+        row["subject"] = fact["subject"]
+    if fact.get("present") is False:
+        row["present"] = False
+    if fact.get("negated") is True:
+        row["negated"] = True
+    if fact.get("source") and fact["source"] != row["value"]:
+        row["source"] = fact["source"]
+    return row
+
+
+def _model_object(obj):
+    row = {key: obj[key] for key in ("objectKey", "kind", "name")}
+    if obj["present"] is False:
+        row["present"] = False
+    for key in ("parentKey", "relatedObjectKeys"):
+        if obj.get(key):
+            row[key] = obj[key]
+    return row
+
+
+def handler(params):
+    state_input = params.get("state")
+    state = _object(state_input, "state")
+    business = _object(state.get("businessData"), "state.businessData")
+    approval = _object(state.get("approval"), "state.approval")
+    bundle = _object(state.get("bundle"), "state.bundle")
+    context = _object(state.get("wordContext"), "state.wordContext")
+
+    products = approval.get("products")
+    facts = approval.get("facts")
+    if not isinstance(products, list) or not isinstance(facts, list):
+        raise ValueError("state.approval.products 和 facts 必须是数组")
+    if not isinstance(context.get("objects"), list):
+        raise ValueError("state.wordContext 缺少批复对象数组")
+    if approval.get("productNameSource") == "CP":
+        products = []
+
+    # 兼容现场可选 input 绑定的原始结构化提取输出，仅补充已有目标产品的审批决议。
+    extracted = params.get("input")
+    if extracted:
+        try:
+            extracted = _load_json(extracted, "input")
+        except ValueError:
+            extracted = None
+        rows = extracted.get("products", []) if isinstance(extracted, dict) else []
+        if isinstance(rows, list):
+            for product in products:
+                if not isinstance(product, dict):
+                    raise ValueError("approval.products 中的产品必须是对象")
+                if product.get("approvalDecisions"):
+                    continue
+                for row in rows:
+                    if (isinstance(row, dict)
+                            and row.get("productName") in (
+                                product.get("productName"), product.get("extractedProductName")
+                            )
+                            and row.get("approvalDecisions")):
+                        product["approvalDecisions"] = deepcopy(row["approvalDecisions"])
+                        break
+
+    keys = _load_json(params.get("value"), "value")
+    if (not isinstance(keys, list) or not keys
+            or any(not isinstance(key, str) or not key.strip() for key in keys)
+            or len(keys) != len(set(keys))):
+        raise ValueError("value 必须是本批非空、无重复的 ruleKey 数组")
+
+    rules = bundle.get("rules")
+    if not isinstance(rules, list):
+        raise ValueError("state.bundle.rules 必须是数组")
+    by_key = {}
+    for rule in rules:
+        if not isinstance(rule, dict) or not isinstance(rule.get("ruleKey"), str):
+            raise ValueError("原始规则缺少有效 ruleKey")
+        if rule["ruleKey"] in by_key:
+            raise ValueError("原始规则 ruleKey 重复")
+        by_key[rule["ruleKey"]] = rule
+    if any(key not in by_key for key in keys):
+        raise ValueError("本批 ruleKey 在原始规则中不存在")
+
+    request = {
+        "approval": {
+            "products": [_model_product(product) for product in products],
+            "facts": [_model_fact(fact) for fact in facts],
+            "objects": [_model_object(obj) for obj in context["objects"]],
+        },
+        "checklist": {
+            "productName": by_key[keys[0]]["productName"],
+            "stage": business.get("prcsStage", ""),
+            "rules": [_model_rule(by_key[key]) for key in keys],
+        },
+    }
+    return {
+        "ok": "yes",
+        "needs_match": "no",
+        "state": state_input if isinstance(state_input, str) else json.dumps(state_input, ensure_ascii=False),
+        "request": json.dumps(request, ensure_ascii=False, separators=(",", ":")),
+        "batches": [],
+        "answer": "",
+        "result": {},
+        "callbackResult": {},
+        **{key: "" for key in (
+            "bsnEvtId", "userNo", "taskId", "aspdNm", "prcsStage", "replyImageUrl"
+        )},
+    }

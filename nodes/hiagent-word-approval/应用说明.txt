@@ -1,0 +1,64 @@
+HiAgent 批复提取与 Word 判断调整｜完整应用说明
+2026 年 11 月 27 日
+
+一、这套文件如何使用
+
+本目录汇总此前两批调整。使用本目录中的批复提取提示词、Word 判断提示词和代码节点文件即可连成一套。先在同一份 HiAgent 工作流草稿中完成全部替换和绑定，再一起发布。
+
+本次调整发生在 HiAgent。已部署支持「适用对象类型」的六列解析器和新版 Word 清单时，可以直接使用现有高码镜像和规则资源。启用类型预筛前，可通过规则内容接口确认 rules 条目中有 applicableObjectTypes。旧五列规则按通用候选处理。
+
+二、逐节点替换及绑定
+
+1. 批复产品与事实提取
+   系统提示词使用《批复产品与事实提取-精简输出-系统提示词.txt》。
+   用户提示词继续绑定现有批复提取准备节点的 request（原变量 prepare_extract_request）。模型输出保持 JSON 的 products 和 facts。
+   明确否定才带 negated=true，有可确定类型才带 objectTypes；事实 source 仍保留供类型原文核验。
+   提取结果输出使用返回完整 JSON 的字段，供下面两个代码节点引用。
+
+2. 限定 CP 产品并过滤一级目录
+   常规版使用《限定CP产品并过滤一级目录-Word仅批复.py》。每批 1 条使用《限定CP产品并过滤一级目录-Word仅批复-每批1条.py》。两个文件二选一。
+   state 继续接当前批复准备流程的状态，value 接第 1 步的完整提取 JSON，body 和 status 分别接 Word 规则内容接口的响应体和状态码，phrases 接话术库快照。
+   Word Batch 的迭代输入继续绑定本节点的 batches。每个批次项是一个规则键数组，以 JSON 字符串传递。
+   state.wordContext 保存供 Word 判断和校验使用的批复对象。state.context 供话术和其他内部流程使用。
+   answer 中可查看 approvalObjectTypes、wordCandidateCount、wordTypeFilteredCount，分别是批复提取出的对象类型、入选规则数和按类型跳过的规则数。
+
+3. 准备当前批次
+   代码使用《准备当前批次-仅批复与本批清单.py》。
+   state 接「限定 CP 产品并过滤一级目录 → state」。
+   value 接 Word Batch 的当前项。
+   input 接第 1 步的完整提取 JSON。此参数在代码里兼容省略，现场应绑定它，以便补入匹配产品的 approvalDecisions。
+   request 输出给 Word 模型。state 是供代码节点使用的完整状态。
+
+4. Word 材料适用判断
+   系统提示词使用《Word材料适用判断-仅批复与本批清单-系统提示词.txt》。
+   用户提示词里只插入「准备当前批次 → request」变量。删除开始节点原始入参、state、限定 CP 的完整 request 等旧引用，并清理模型节点的其他业务输入绑定。
+   正常 request 顶层恰好两个字段。approval 含批复提取出的 products、facts、objects；checklist 含目标产品、当前阶段以及本批 rules。
+   原始 CP 入参、批复全文、整份 Word 正文和规程依据留在代码侧。rules 中的 ruleKey 用于逐条输出和校验，categoryPath 是材料目录路径。
+   模型保持输出 decisions，供校验节点读取。仅在 CP 中出现的主体、金额或条件不进入 Word 判断。批复缺少必要依据时，相应规则可返回 EXCLUDE / UNKNOWN。
+
+5. 校验当前批次
+   代码使用《校验当前批次-Word仅批复.py》。
+   state 接「限定 CP 产品并过滤一级目录 → state」，body 接 Word Batch 当前项，value 接「Word 材料适用判断 → 完整模型 JSON」。
+   Word Batch 的每项输出使用本节点的 answer。校验按 state.wordContext 检查规则键、主体、父对象范围和覆盖完整性。
+
+6. 合并并输出 A 和 B
+   基准版代码使用《合并并输出A和B-Word仅批复.py》。
+   state 接「限定 CP 产品并过滤一级目录 → state」，words 接 Word Batch 汇总输出，value 接「话术命中转材料 → phrase_result」。
+   如果现场合并节点已有目录拼接等定制，应在现有代码的 handler 中，把 _accepted_word 的最后一个参数由 context 改为 data.get('wordContext', context)，保留现场其他逻辑。随附完整文件可供对照。
+   话术仍按原上下文复核，Word 和话术命中同一主体时沿用同一对象键。End 的成功路径输出完整 result 和 callbackResult。
+
+三、批大小和并发
+
+现有生产批大小可沿用。普通文件默认 WORD_BATCH_SIZE = 20，单条版为 1。设为 1–20 条只需调整这一个常量。需要超过 20 条时，同时调整「校验当前批次」对批大小的上限。
+
+Word Batch 的「最大迭代次数」至少覆盖最大预筛候选数除以每批条数并向上取整。当前这套 75 份清单单笔规则上限为 185 条，选单条版时可将最大迭代次数设为 200。「并发数」控制同一时间运行几批，可沿用现场设置。
+
+四、发布前后怎么核对
+
+1. 看批复提取输出。没有类型的事实依然存在，且可以省略 objectTypes。明确否定仍有 negated=true。源句保留在提取输出。
+2. 看限定 CP 节点的 answer 和 batches。通用规则通过类型预筛，类型专属规则按批复提取类型匹配。所有事实的类型都为空时，新版清单只留下通用候选。
+3. 在 Word 模型节点的运行详情直接看实际用户消息。应只有 approval 和 checklist。完整 state 出现在代码节点调试详情属于正常，Word 的用户提示词引用的是 request。
+4. 核对有主体的案例。只在 CP 里出现的主体不进入 Word 对象列表。批复同时明确两位担保人时，观察 Word 决定是否逐个处理两位主体，校验和汇总是否通过。
+5. 核对 End 的 result 和 callbackResult，以及话术已确认的补充材料。需要比较耗时时，记下同一笔任务的 Word 批次数、模型耗时和整笔任务耗时。
+
+本地验证覆盖精简输入、空类型事实、明确否定、主体覆盖和 Word 与话术的同主体合并。现场绑定以实际发布的工作流为准。

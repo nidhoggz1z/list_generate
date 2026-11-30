@@ -1,0 +1,752 @@
+# HiAgent「合并并输出 A 和 B」完整替换。格式 A 不含 productName，B 保持原格式。
+
+import asyncio
+
+
+def matches_business_stage(title, business_data):
+    """Compare only a first-level heading; headings without stage words stay eligible."""
+    aliases = {'放贷': '放款', '放款': '放款', '签约': '签约',
+               '抵押': '抵押', '质押': '质押', '保证': '保证'}
+
+    def terms(text):
+        text = re.sub(r'\s+', '', text)
+        return {canonical for word, canonical in aliases.items() if word in text}
+
+    value = (business_data or {}).get('grtstlRcmbNm') or ''
+    requested, directory = terms(value), terms(title)
+    return not requested or not directory or bool(requested & directory)
+
+
+def rule_category_path(rule):
+    return [dict(categoryId=g['sourceRuleId'], categoryName=g['title']) for g in rule.get('groups', [])]
+
+
+def select_category(catalog, product, identifiers):
+    """An empty model selection means the last original first-level category."""
+    if not isinstance(identifiers, list) or any(not isinstance(i, str) or not i.strip() for i in identifiers):
+        raise ValueError('Invalid category path')
+    paths = catalog.get(product, [])
+    if identifiers:
+        matches = [p for p in paths if [g['categoryId'] for g in p] == identifiers]
+        if len(matches) != 1:
+            raise ValueError('Category is not in this product Word catalog')
+        return deepcopy(matches[0])
+    roots = [p for p in paths if len(p) == 1]
+    return deepcopy(roots[-1]) if roots else []
+
+
+def iter_materials(items):
+    """Leaves in display order: child directories, then direct materials."""
+    def walk(categories):
+        for category in categories:
+            yield from walk(category['children'])
+            yield from category['materials']
+    for product in items:
+        yield from walk(product['categories'])
+
+
+def group_materials(products, located_items, catalog, cancel_check=lambda: False):
+    """Group (material, source path) pairs and prune empty source directories."""
+    result = []
+    for product in products:
+        if cancel_check():
+            raise asyncio.CancelledError()
+        name = product['productName']
+        roots, by_path = [], {}
+
+        def ensure(path):
+            siblings, parent = roots, ()
+            for group in path:
+                identifier, title = group['categoryId'], group['categoryName']
+                if not isinstance(identifier, str) or not identifier.strip() or not isinstance(title, str) or not title.strip():
+                    raise ValueError('Empty source directory')
+                key = (*parent, identifier)
+                if key not in by_path:
+                    node = dict(categoryId=identifier, categoryName=title, children=[], materials=[])
+                    siblings.append(node)
+                    by_path[key] = node
+                node = by_path[key]
+                if node['categoryName'] != title:
+                    raise ValueError('Ambiguous source directory ID')
+                siblings, parent = node['children'], key
+            return node
+
+        for path in catalog.get(name, []):
+            ensure(path)
+        for item, path in located_items:
+            if cancel_check():
+                raise asyncio.CancelledError()
+            if item['productName'] == name:
+                path = path or [dict(categoryId='UNCATEGORIZED', categoryName='未分类材料')]
+                ensure(path)['materials'].append(deepcopy(item))
+
+        def prune(categories):
+            kept = []
+            for node in categories:
+                node['children'] = prune(node['children'])
+                if node['children'] or node['materials']:
+                    kept.append(node)
+            return kept
+
+        result.append(dict(productName=name, categories=prune(roots)))
+    return result
+
+
+def _split_display_metadata(text, default_field=None):
+    """Split labeled regulation cells; publication references are not display fields."""
+    fields = {'来源系统': 'sourceSystem', '制度依据': 'policyBasis',
+              '发布部门': 'publishDepartment', '发布日期': 'publishDate'}
+    parts = re.split(r'[ \t]*(来源系统|制度依据|发布依据|发布部门|发布日期)[ \t]*[：:][ \t]*', text)
+    if len(parts) == 1:
+        return None
+    values = {fields[label]: value.strip() for label, value in zip(parts[1::2], parts[2::2])
+              if label in fields and value.strip()}
+    if default_field and parts[0].strip():
+        values.setdefault(default_field, parts[0].strip())
+    return values
+
+
+def display_metadata(instance, regulation=''):
+    """Normalize inline/multiline labels without changing source data."""
+    defaults = dict(sourceSystem='上银办', policyBasis='', publishDate='2026年', publishDepartment='上海银行')
+    metadata, unpacked = dict(instance), {}
+    for field in defaults:
+        packed = _split_display_metadata(instance.get(field, ''), field)
+        if packed is not None:
+            metadata[field] = ''
+            unpacked.update(packed)
+    metadata.update(unpacked)
+    metadata.update(_split_display_metadata(regulation) or {})
+    return {field: metadata.get(field, '') if metadata.get(field, '').strip() else default
+            for field, default in defaults.items()}
+
+
+def material_name(product, instance, *, legacy=False):
+    name = instance['materialName']
+    prefix = f'[{product}]'
+    if name.startswith(prefix):
+        name = name[len(prefix):]
+    subject, requirement = instance['subject'], instance['requirement']
+    if not name.strip():
+        return ''
+    if legacy:
+        # Historical category matching must use the title stored by the old formatter.
+        if subject.strip() and subject not in name:
+            name = subject + name
+        if requirement.strip() and requirement not in name:
+            name += f'（{requirement}）'
+        return prefix + name
+    if requirement.strip():
+        name = name.removesuffix(f'（{requirement}）')
+    if subject.strip():
+        if name.endswith(f'（{subject}）'):
+            name = name.removesuffix(f'（{subject}）')
+        elif name.startswith(subject):
+            name = name[len(subject):]
+        name += f'（{subject}）'
+    if requirement.strip() and requirement not in name:
+        name += f'（{requirement}）'
+    return prefix + name
+
+
+def _check(cancel_check):
+    if cancel_check():
+        raise asyncio.CancelledError()
+
+
+def _text(value, required=False):
+    if not isinstance(value, str) or required and not value.strip():
+        raise ValueError()
+    return value
+
+
+def _excluded_decision(rule, reason):
+    return dict(productName=rule['productName'], ruleKey=rule['ruleKey'],
+        action='CHECK' if rule['kind'] == 'CHECK' else 'EXCLUDE', applicability='NOT_APPLICABLE',
+        objectKinds=[], scopeObjectKey='', reason=reason,
+        evidence=[dict(type='RULE', ruleKey=rule['ruleKey'], quote=rule['cells'][1])],
+        instances=[], excludedObjects=[])
+
+
+def catalog_from_rules(rules, product_names):
+    catalog = {name: [] for name in product_names}
+    for rule in rules:
+        path = rule_category_path(rule)
+        paths = catalog.setdefault(rule['productName'], [])
+        for depth in range(1, len(path) + 1):
+            if path[:depth] not in paths:
+                paths.append(deepcopy(path[:depth]))
+    return catalog
+
+
+class PhraseMaterialError(Exception):
+    """Safe all-or-nothing failure of supplemental generation."""
+
+
+def validate_phrase_materials(decisions, phrase_rules, approval, word_rules, resolved_context,
+                              cancel_check=lambda: False, category_catalog=None):
+    """Require exact row/product/leaf decisions and source/object references.
+
+    Semantic equivalence and the declared product/subject scope remain model
+    judgements. A quote must be a real nonempty continuous span of one page.
+    """
+    _check(cancel_check)
+    try:
+        expected = {r['rowKey']: r for r in phrase_rules}
+        products = [p['productName'] for p in approval['products']]
+        catalog = category_catalog if category_catalog is not None else catalog_from_rules(word_rules, products)
+        pages = {p['page_number']: p['text'] + '\n' + '\n'.join('\t'.join(row) for row in p['tables'])
+                 for p in approval['pages']}
+        words = {r['ruleKey']: r for r in word_rules}
+        objects = {o['objectKey']: o for o in resolved_context['objects']}
+        if not isinstance(decisions, list) or not expected or len(expected) != len(phrase_rules):
+            raise ValueError()
+        by_key = {}
+        for d in deepcopy(decisions):
+            _check(cancel_check)
+            if set(d) != {'rowKey', 'scope', 'matches', 'products'}:
+                raise ValueError()
+            key = d['rowKey']
+            if key not in expected or key in by_key or d['scope'] not in ('NONE', 'EXPLICIT', 'COMMON', 'UNKNOWN'):
+                raise ValueError()
+            if not isinstance(d['matches'], list) or not isinstance(d['products'], list):
+                raise ValueError()
+            if not d['matches']:
+                if d['scope'] != 'NONE' or d['products']:
+                    raise ValueError()
+            else:
+                if d['scope'] == 'NONE' or not d['products']:
+                    raise ValueError()
+                for match in d['matches']:
+                    if (set(match) != {'page_number', 'quote'} or type(match['page_number']) is not int
+                            or match['page_number'] not in pages
+                            or _text(match['quote'], True) not in pages[match['page_number']]):
+                        raise ValueError()
+                names = []
+                leaves = {m['materialKey']: m for m in expected[key]['materials']}
+                for product in d['products']:
+                    _check(cancel_check)
+                    if set(product) != {'productName', 'materials'}:
+                        raise ValueError()
+                    name = product['productName']
+                    if name not in products or name in names or not isinstance(product['materials'], list):
+                        raise ValueError()
+                    names.append(name)
+                    seen = set()
+                    for material in product['materials']:
+                        material.setdefault('applicability', 'UNKNOWN')
+                        if set(material) != {'materialKey', 'applicability', 'categoryPath', 'instances'}:
+                            raise ValueError()
+                        state = material['applicability']
+                        if state not in ('APPLICABLE', 'NOT_APPLICABLE', 'UNKNOWN'):
+                            raise ValueError()
+                        leaf = material['materialKey']
+                        if (leaf not in leaves or leaf in seen or not isinstance(material['instances'], list)
+                                or state == 'APPLICABLE' and not material['instances']):
+                            raise ValueError()
+                        seen.add(leaf)
+                        identifiers = material['categoryPath']
+                        if not isinstance(identifiers, list):
+                            raise ValueError()
+                        path = select_category(catalog, name, identifiers) if identifiers else []
+                        material['categoryPath'] = [g['categoryId'] for g in path]
+                        identities = set()
+                        unlocated = False
+                        for instance in material['instances']:
+                            _check(cancel_check)
+                            if set(instance) != {'objectKey', 'subject', 'materialName', 'requirement', 'wordRuleKey'}:
+                                raise ValueError()
+                            for field in instance:
+                                _text(instance[field], field == 'materialName')
+                            obj, word = instance['objectKey'], instance['wordRuleKey']
+                            if obj:
+                                if (obj not in objects or not objects[obj]['present']
+                                        or objects[obj]['productName'] != name or instance['subject'] != objects[obj]['name']):
+                                    raise ValueError()
+                            elif instance['subject']:
+                                raise ValueError()
+                            if word and (word not in words or words[word]['productName'] != name):
+                                raise ValueError()
+                            exact = [r for r in word_rules if r['productName'] == name
+                                     and r['cells'][1] == instance['materialName']]
+                            unlocated |= not path and not word and len(exact) != 1
+                            identity = (obj, word)
+                            if identity in identities:
+                                raise ValueError()
+                            identities.add(identity)
+                            # Names come from an allowed source; contracts may adapt to the product.
+                            if not word and instance['materialName'] != leaves[leaf]['name'] and '合同' not in leaves[leaf]['name']:
+                                raise ValueError()
+                        if unlocated:
+                            material['applicability'] = 'UNKNOWN'
+                        if state != 'APPLICABLE' or unlocated:
+                            material['instances'] = []
+                    if seen != set(leaves):
+                        raise ValueError()
+                    product['materials'].sort(key=lambda m: list(leaves).index(m['materialKey']))
+                d['products'].sort(key=lambda p: products.index(p['productName']))
+                if d['scope'] == 'UNKNOWN':
+                    d.update(scope='NONE', matches=[], products=[])
+            by_key[key] = d
+        if set(by_key) != set(expected):
+            raise ValueError()
+        return [by_key[r['rowKey']] for r in phrase_rules]
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise PhraseMaterialError('话术补充无效：话术覆盖、批复引用、整包材料、产品或主体校验失败') from None
+
+
+def merge_phrase_materials(word_rules, word_decisions, phrase_decisions, phrase_snapshot,
+                           cancel_check=lambda: False, category_catalog=None, business_data=None):
+    """Merge validated bundles before public projection; no mutation of inputs.
+
+    Word identity/name wins; confirmed Excel requirements win after stage gates.
+    Only merge equal product/object identities; unknown applicability is skipped.
+    """
+    rules, decisions = deepcopy(word_rules), deepcopy(word_decisions)
+    by_rule = {r['ruleKey']: r for r in rules}
+    by_decision = {d['ruleKey']: d for d in decisions}
+    rows = {r['rowKey']: r for r in phrase_snapshot['rules']}
+    catalog = category_catalog if category_catalog is not None else catalog_from_rules(
+        word_rules, list(dict.fromkeys(r['productName'] for r in word_rules)))
+    added = {}
+    exact_words = {}
+    for rule in rules:
+        exact_words.setdefault((rule['productName'], rule['cells'][1]), []).append(rule['ruleKey'])
+
+    def combine(old, new):
+        return old if not new or new in old else new if not old else old + '；' + new
+
+    for d in phrase_decisions:
+        _check(cancel_check)
+        if d['scope'] in ('NONE', 'UNKNOWN'):
+            continue
+        row = rows[d['rowKey']]
+        leaves = {m['materialKey']: m for m in row['materials']}
+        reason = f'话术库第{row["rowNumber"]}行（{row["phraseId"]}）命中：' + '；'.join(
+            f'批复第{m["page_number"]}页“{m["quote"]}”' for m in d['matches'])
+        for product in d['products']:
+            for material in product['materials']:
+                if material.get('applicability') != 'APPLICABLE':
+                    continue
+                leaf = leaves[material['materialKey']]
+                for instance in material['instances']:
+                    _check(cancel_check)
+                    name, obj = product['productName'], instance['objectKey']
+                    key = instance['wordRuleKey']
+                    if not key:
+                        candidates = exact_words.get((name, instance['materialName']), [])
+                        if len(candidates) == 1:
+                            key = candidates[0]
+                        elif len(candidates) > 1:
+                            continue
+                    if not key and not material['categoryPath']:
+                        continue
+                    path = ([dict(categoryId=g['sourceRuleId'], categoryName=g['title'])
+                             for g in by_rule[key].get('groups', [])] if key else
+                            select_category(catalog, name, material['categoryPath']))
+                    if path and not matches_business_stage(path[0]['categoryName'], business_data):
+                        continue
+                    word_match = bool(key)
+                    if not key:
+                        identity = (name, instance['materialName'])
+                        key = added.get(identity)
+                        if key is None:
+                            key = json.dumps(['话术库', name, material['materialKey'], instance['materialName']], ensure_ascii=False)
+                            added[identity] = key
+                            rule = dict(productName=name, ruleKey=key, sourceRuleId=leaf['sourceRuleId'],
+                                kind='MATERIAL', cells=[leaf['sourceRuleId'], instance['materialName'], '', leaf['context'], ''],
+                                groups=[dict(sourceRuleId=g['categoryId'], title=g['categoryName']) for g in path])
+                            rules.append(rule)
+                            by_rule[key] = rule
+                            target = dict(productName=name, ruleKey=key, action='KEEP', instances=[],
+                                applicability='APPLICABLE',
+                                reason=reason, evidence=[], objectKinds=[], scopeObjectKey='', excludedObjects=[])
+                            decisions.append(target)
+                            by_decision[key] = target
+                    rule, target = by_rule[key], by_decision[key]
+                    rule['kind'] = 'MATERIAL'
+                    target['action'] = 'KEEP'
+                    target['applicability'] = 'APPLICABLE'
+                    target['reason'] = combine(target['reason'], reason)
+                    target['excludedObjects'] = [o for o in target['excludedObjects'] if o['objectKey'] != obj]
+                    requirement = combine(leaf['name'], instance['requirement'])
+                    existing = next((i for i in target['instances'] if i['objectKey'] == obj), None)
+                    if existing is None and obj:
+                        # A previously generic instance becomes specific, without a second copy.
+                        existing = next((i for i in target['instances'] if not i['objectKey']), None)
+                        if existing is not None:
+                            existing.update(objectKey=obj, subject=instance['subject'])
+                    if existing is None:
+                        existing = dict(objectKey=obj, subject=instance['subject'], materialName=rule['cells'][1],
+                            requirement='', reason='', evidence=[])
+                        if word_match:
+                            for field in ('sourceSystem', 'policyBasis', 'publishDate', 'publishDepartment'):
+                                value = next((i[field] for i in target['instances'] if i.get(field, '').strip()), '')
+                                if value:
+                                    existing[field] = value
+                            existing.setdefault('policyBasis', rule['cells'][4])
+                        target['instances'].append(existing)
+                    # Discard the old conditional wording on the first Excel override.
+                    if existing.get('_phrase_override'):
+                        existing['requirement'] = combine(existing['requirement'], requirement)
+                    else:
+                        existing['requirement'] = requirement
+                    existing['_phrase_override'] = True
+                    existing['materialName'] = rule['cells'][1]
+                    existing['reason'] = combine(existing['reason'], reason)
+    for d in decisions:
+        for instance in d['instances']:
+            instance.pop('_phrase_override', None)
+    _check(cancel_check)
+    return rules, decisions
+
+
+from copy import deepcopy
+
+
+IDENTITY=('bsnEvtId','userNo','taskId')
+
+
+def _load(value):
+    return json.loads(value) if isinstance(value,str) else deepcopy(value)
+
+
+def _require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _word_text(value, label, required=False):
+    if not isinstance(value, str) or (required and not value.strip()):
+        raise ValueError(label + '必须是字符串')
+    return value
+
+
+def validate_word(value, bundle, context, business):
+    """只校验规则/对象/范围/覆盖完整性，不执行模型引文校验。"""
+    rows = _load(value)
+    rows = rows.get('decisions') if isinstance(rows, dict) else rows
+    if not isinstance(rows, list):
+        raise ValueError('Word 决定必须是数组')
+    rules = {rule['ruleKey']: rule for rule in bundle['rules']}
+    if len(rules) != len(bundle['rules']):
+        raise ValueError('原规则键重复')
+    objects = {obj['objectKey']: obj for obj in context['objects']}
+    if len(objects) != len(context['objects']):
+        raise ValueError('原对象键重复')
+
+    result = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError('Word 决定必须是对象')
+        key = _word_text(row.get('ruleKey'), 'ruleKey', True)
+        if key not in rules or key in result:
+            raise ValueError('Word 决定规则键无效或重复')
+        rule = rules[key]
+        product = rule['productName']
+        action = row.get('action')
+        if action not in ('KEEP', 'EXCLUDE', 'CHECK') or ((rule['kind'] == 'CHECK') != (action == 'CHECK')):
+            raise ValueError('规则处理类型不一致')
+        applicability = row.get('applicability')
+        if applicability not in ('APPLICABLE', 'NOT_APPLICABLE', 'UNKNOWN'):
+            raise ValueError('适用性字段无效')
+        reason = _word_text(row.get('reason'), 'reason', True)
+        kinds = row.get('objectKinds')
+        valid_kinds = {'customer', 'subcontract', 'guarantor', 'jointGuarantor', 'collateral', 'subject'}
+        if (not isinstance(kinds, list) or any(not isinstance(kind, str) for kind in kinds)
+                or len(kinds) != len(set(kinds)) or not set(kinds) <= valid_kinds):
+            raise ValueError('objectKinds 无效')
+        scope = _word_text(row.get('scopeObjectKey'), 'scopeObjectKey')
+
+        def lineage(object_key):
+            chain = []
+            while object_key:
+                if object_key in chain or object_key not in objects or objects[object_key]['productName'] != product:
+                    raise ValueError('对象归属或父对象链无效')
+                chain.append(object_key)
+                object_key = objects[object_key].get('parentKey', '')
+            return chain
+
+        if scope and (scope not in objects or not objects[scope]['present'] or not lineage(scope)):
+            raise ValueError('scopeObjectKey 无效')
+        targets = [
+            obj['objectKey'] for obj in context['objects']
+            if obj['productName'] == product and obj['present'] and obj['kind'] in kinds
+            and (not scope or scope in lineage(obj['objectKey']))
+        ]
+        if not kinds:
+            targets = ['']
+        instances, excluded = row.get('instances'), row.get('excludedObjects')
+        if not isinstance(instances, list) or not isinstance(excluded, list):
+            raise ValueError('实例及排除对象必须是数组')
+        normalized = dict(
+            productName=product, ruleKey=key, action=action, applicability=applicability,
+            objectKinds=kinds, scopeObjectKey=scope, reason=reason, instances=[], excludedObjects=[],
+        )
+        if action != 'KEEP':
+            if instances or excluded:
+                raise ValueError('CHECK/EXCLUDE 不能包含材料实例')
+            result[key] = normalized
+            continue
+
+        seen = set()
+        for field, items in (('instances', instances), ('excludedObjects', excluded)):
+            for item in items:
+                if not isinstance(item, dict):
+                    raise ValueError('对象条目必须是对象')
+                object_key = _word_text(item.get('objectKey'), 'objectKey')
+                if object_key not in targets or object_key in seen:
+                    raise ValueError('对象超出范围或重复')
+                seen.add(object_key)
+                item_reason = _word_text(item.get('reason'), '对象 reason', True)
+                if field == 'excludedObjects':
+                    normalized[field].append(dict(objectKey=object_key, reason=item_reason))
+                    continue
+                subject = _word_text(item.get('subject'), 'subject')
+                expected_name = objects[object_key]['name'] if object_key else ''
+                if subject != expected_name:
+                    raise ValueError('主体名称与对象不一致')
+                normalized[field].append(dict(
+                    objectKey=object_key, subject=expected_name,
+                    materialName=rule['cells'][1],
+                    requirement=_word_text(item.get('requirement'), 'requirement'),
+                    reason=item_reason,
+                ))
+        if applicability != 'APPLICABLE' or not instances or seen != set(targets):
+            normalized.update(action='EXCLUDE', applicability='UNKNOWN',
+                              reason='对象展开不完整或适用性未确认，跳过本规则。',
+                              instances=[], excludedObjects=[])
+        else:
+            normalized['instances'].sort(key=lambda item: targets.index(item['objectKey']))
+            normalized['excludedObjects'].sort(key=lambda item: targets.index(item['objectKey']))
+        result[key] = normalized
+    if set(result) != set(rules):
+        raise ValueError('Word 规则覆盖不完整')
+    return [result[rule['ruleKey']] for rule in bundle['rules']]
+
+
+import re
+
+
+from datetime import datetime, timedelta, timezone
+
+
+CALLBACK_ZONE = timezone(timedelta(hours=8))
+
+
+CALLBACK_ITEM_FIELDS = ('materialName', 'sourceSystem', 'policyBasis', 'publishDate', 'publishDepartment')
+
+
+def callback_time(value):
+    parsed = datetime.fromisoformat(value) if isinstance(value, str) else value
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=CALLBACK_ZONE)
+    return parsed.astimezone(CALLBACK_ZONE)
+
+
+def _callback_iso(value):
+    return value.replace(tzinfo=None).isoformat(timespec='seconds')
+
+
+def _callback_publish_date(value, completed):
+    text = value.strip().rstrip('。.;； ') if isinstance(value, str) else ''
+    try:
+        return _callback_iso(callback_time(text))
+    except ValueError:
+        pass
+    normalized = re.sub(r'\s+', '', text).replace('年', '-').replace('月', '-').replace('日', '')
+    normalized = normalized.replace('/', '-').replace('.', '-').rstrip('-')
+    match = re.fullmatch(r'(\d{4})(?:-(\d{1,2}))?(?:-(\d{1,2}))?', normalized)
+    if match:
+        year, month, day = match.groups()
+        try:
+            return _callback_iso(datetime(int(year), int(month or 1), int(day or 1)))
+        except ValueError:
+            pass
+    return _callback_iso(completed.replace(hour=0, minute=0, second=0, microsecond=0))
+
+
+def build_callback(task_id, status, completed_at, materials=(), error_msg=''):
+    completed = callback_time(completed_at)
+    if status not in ('DONE', 'FAILED'):
+        raise ValueError('无效的回调终态')
+    items = []
+    if status == 'DONE':
+        for material in materials:
+            item = {key: material[key] for key in CALLBACK_ITEM_FIELDS}
+            item['publishDate'] = _callback_publish_date(item['publishDate'], completed)
+            items.append(item)
+    return dict(taskId=task_id, taskStatus=status, generatedAt=_callback_iso(completed),
+                errorMsg=error_msg, checkListItems=items)
+
+
+import json
+
+
+from datetime import datetime, timezone
+
+
+def _refactor_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+
+
+def _refactor_failure(business, message):
+    result = dict(**{key: business.get(key, '') for key in IDENTITY}, status='FAILED', reason=message)
+    return result, build_callback(result['taskId'], 'FAILED', datetime.now(timezone.utc), error_msg=message)
+
+
+def _decision_rows(value):
+    """读取正文中的决定。空回复和无法解析的批次贡献零条。"""
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith('```') and text.endswith('```'):
+            header, separator, remainder = text.partition('\n')
+            if separator and header.lower().strip() in ('```', '```json'):
+                text = remainder[:-3].strip()
+        try:
+            value = json.loads(text)
+        except ValueError:
+            return
+    if isinstance(value, list):
+        for item in value:
+            yield from _decision_rows(item)
+    elif isinstance(value, dict):
+        if 'ruleKey' in value or 'rowKey' in value:
+            yield value
+        else:
+            for key in ('decisions', 'output', 'answer', 'raw_output'):
+                if key in value:
+                    yield from _decision_rows(value[key])
+                    break
+
+
+def _accepted_word(value, rules, context):
+    rules_by_key = {rule['ruleKey']: rule for rule in rules}
+    accepted = {}
+    for item in _decision_rows(value):
+        key = item.get('ruleKey')
+        if not isinstance(key, str) or key not in rules_by_key or key in accepted:
+            continue
+        try:
+            checked = validate_word([item], {'rules': [rules_by_key[key]]}, context, {})
+        except ValueError:
+            continue
+        accepted[key] = checked[0]
+    return accepted
+
+
+def _partial_output():
+    return dict(ok='yes', needs_match='no', request='', batches=[], answer='', result={}, callbackResult={},
+                **{key: '' for key in (*IDENTITY, 'aspdNm', 'prcsStage', 'replyImageUrl')})
+
+
+def _metadata_from_original_rule(rule, instance):
+    reference = rule.get("policyReference")
+    cells = rule.get("cells", [])
+
+    if reference is None or reference == "":
+        reference = cells[4] if isinstance(cells, list) and len(cells) > 4 else ""
+
+    if isinstance(reference, dict):
+        return display_metadata(reference)
+
+    if isinstance(reference, str) and reference.strip():
+        reference = reference.replace("发布依据：", "制度依据：").replace("发布依据:", "制度依据:")
+        fields = _split_display_metadata(reference, "policyBasis")
+        if fields is None:
+            fields = {"policyBasis": reference.strip()}
+        return display_metadata(fields)
+
+    return display_metadata(instance)
+
+
+def _public_without_product_name(value):
+    if isinstance(value, list):
+        return [_public_without_product_name(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _public_without_product_name(item) for key, item in value.items() if key != 'productName'}
+    return value
+
+
+def _finish_partial(business, approval, bundle, context, word, validated, *, stage_business=None):
+    rules,decisions=merge_phrase_materials(bundle['rules'],word,validated,bundle['phraseLibrary'],
+        category_catalog=bundle['categories'],business_data=business if stage_business is None else stage_business)
+    by_key={d['ruleKey']:d for d in decisions}
+    docs={d['name']:d for d in bundle['documents']}
+    located=[]
+    for product in approval['products']:
+        name=product['productName']
+        for rule in rules:
+            if rule['productName']!=name:
+                continue
+            decision=by_key[rule['ruleKey']]
+            if decision['action']!='KEEP':
+                continue
+            for instance in decision['instances']:
+                metadata=_metadata_from_original_rule(rule, instance)
+                item=dict(itemType='MATERIAL',productName=name,materialName=material_name(name,instance),
+                    applicability='APPLICABLE',requirement=instance['requirement'],**metadata)
+                located.append((item,rule_category_path(rule)))
+    products=[dict(extractedProductName=p['extractedProductName'],productName=p['productName'],
+        checklistFileName=docs[p['productName']]['filename']) for p in approval['products']]
+    items=group_materials(products,located,bundle['categories'])
+    total=len(list(iter_materials(items)))
+    _require(total>0,'没有可输出材料')
+    return dict(**{k:business[k] for k in IDENTITY},message='生成完成',
+        data=dict(generatedAt=datetime.now(timezone.utc).isoformat(),total=total,products=products,items=items))
+
+
+def _accepted_phrases(value, approval, bundle, context):
+    rules = {row['rowKey']: row for row in bundle['phraseLibrary']['rules']}
+    cited = dict(approval, pages=[dict(page_number=1, text=approval['text'], tables=[])])
+    accepted = {}
+    for item in _decision_rows(value):
+        key = item.get('rowKey')
+        if not isinstance(key, str) or key not in rules or key in accepted:
+            continue
+        try:
+            checked = validate_phrase_materials(
+                [item], [rules[key]], cited, bundle['rules'], context, category_catalog=bundle['categories']
+            )
+        except PhraseMaterialError:
+            continue
+        accepted[key] = checked[0]
+    return [accepted[key] for key in rules if key in accepted]
+
+
+def handler(params):
+    data = _load(params.get('state')) or {}
+    business = data.get('businessData', {})
+    out = _partial_output()
+    try:
+        approval, bundle, context = data['approval'], data['bundle'], data['context']
+        rules = bundle['rules']
+        word_context = data.get('wordContext', context)
+        accepted = _accepted_word(params.get('words'), rules, word_context)
+        phrases = _accepted_phrases(params.get('value'), approval, bundle, context)
+        out['answer'] = _refactor_json(dict(
+            wordAccepted=len(accepted), wordSkipped=len(rules) - len(accepted),
+            phraseAccepted=len(phrases), phraseSkipped=len(bundle['phraseLibrary']['rules']) - len(phrases),
+        ))
+
+        # 保留规则供有效话术引用，缺失的 Word 决定本身不产出材料。
+        decisions = [
+            accepted[rule['ruleKey']] if rule['ruleKey'] in accepted
+            else _excluded_decision(rule, '没有通过校验的 Word 决定，跳过。')
+            for rule in rules
+        ]
+        result = _finish_partial(business, approval, bundle, context, decisions, phrases, stage_business={})
+        out['result'] = result
+        out['callbackResult'] = build_callback(business['taskId'], 'DONE', result['data']['generatedAt'],
+                                               iter_materials(result['data']['items']))
+        for material, callback_item in zip(iter_materials(result['data']['items']),
+                                           out['callbackResult']['checkListItems']):
+            material['publishDate'] = callback_item['publishDate'].replace('T', ' ', 1)
+    except Exception as error:
+        message = '未生成适用材料' if str(error) == '没有可输出材料' else 'Word 或话术结果合并失败'
+        out['ok'] = 'no'
+        out['result'], out['callbackResult'] = _refactor_failure(business, message)
+    if out['result'].get('data'):
+        out['result']['data'] = _public_without_product_name(out['result']['data'])
+    out['state'] = _refactor_json(data)
+    return out

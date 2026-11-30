@@ -1,0 +1,265 @@
+# HiAgent「校验当前批次」完整替换。保留对象范围校验，模型不输出产品、材料名、证据。
+
+from copy import deepcopy
+
+
+IDENTITY=('bsnEvtId','userNo','taskId')
+
+
+def _load(value):
+    return json.loads(value) if isinstance(value,str) else deepcopy(value)
+
+
+def _require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _word_text(value, label, required=False):
+    if not isinstance(value, str) or (required and not value.strip()):
+        raise ValueError(label + '必须是字符串')
+    return value
+
+
+def validate_word(value, bundle, context, business):
+    """只校验规则/对象/范围/覆盖完整性，不执行模型引文校验。"""
+    rows = _load(value)
+    rows = rows.get('decisions') if isinstance(rows, dict) else rows
+    if not isinstance(rows, list):
+        raise ValueError('Word 决定必须是数组')
+    rules = {rule['ruleKey']: rule for rule in bundle['rules']}
+    if len(rules) != len(bundle['rules']):
+        raise ValueError('原规则键重复')
+    objects = {obj['objectKey']: obj for obj in context['objects']}
+    if len(objects) != len(context['objects']):
+        raise ValueError('原对象键重复')
+
+    result = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError('Word 决定必须是对象')
+        key = _word_text(row.get('ruleKey'), 'ruleKey', True)
+        if key not in rules or key in result:
+            raise ValueError('Word 决定规则键无效或重复')
+        rule = rules[key]
+        product = rule['productName']
+        action = row.get('action')
+        if action not in ('KEEP', 'EXCLUDE', 'CHECK') or ((rule['kind'] == 'CHECK') != (action == 'CHECK')):
+            raise ValueError('规则处理类型不一致')
+        applicability = row.get('applicability')
+        if applicability not in ('APPLICABLE', 'NOT_APPLICABLE', 'UNKNOWN'):
+            raise ValueError('适用性字段无效')
+        reason = _word_text(row.get('reason'), 'reason', True)
+        kinds = row.get('objectKinds')
+        valid_kinds = {'customer', 'subcontract', 'guarantor', 'jointGuarantor', 'collateral', 'subject'}
+        if (not isinstance(kinds, list) or any(not isinstance(kind, str) for kind in kinds)
+                or len(kinds) != len(set(kinds)) or not set(kinds) <= valid_kinds):
+            raise ValueError('objectKinds 无效')
+        scope = _word_text(row.get('scopeObjectKey'), 'scopeObjectKey')
+
+        def lineage(object_key):
+            chain = []
+            while object_key:
+                if object_key in chain or object_key not in objects or objects[object_key]['productName'] != product:
+                    raise ValueError('对象归属或父对象链无效')
+                chain.append(object_key)
+                object_key = objects[object_key].get('parentKey', '')
+            return chain
+
+        if scope and (scope not in objects or not objects[scope]['present'] or not lineage(scope)):
+            raise ValueError('scopeObjectKey 无效')
+        targets = [
+            obj['objectKey'] for obj in context['objects']
+            if obj['productName'] == product and obj['present'] and obj['kind'] in kinds
+            and (not scope or scope in lineage(obj['objectKey']))
+        ]
+        if not kinds:
+            targets = ['']
+        instances, excluded = row.get('instances'), row.get('excludedObjects')
+        if not isinstance(instances, list) or not isinstance(excluded, list):
+            raise ValueError('实例及排除对象必须是数组')
+        normalized = dict(
+            productName=product, ruleKey=key, action=action, applicability=applicability,
+            objectKinds=kinds, scopeObjectKey=scope, reason=reason, instances=[], excludedObjects=[],
+        )
+        if action != 'KEEP':
+            if instances or excluded:
+                raise ValueError('CHECK/EXCLUDE 不能包含材料实例')
+            result[key] = normalized
+            continue
+
+        seen = set()
+        for field, items in (('instances', instances), ('excludedObjects', excluded)):
+            for item in items:
+                if not isinstance(item, dict):
+                    raise ValueError('对象条目必须是对象')
+                object_key = _word_text(item.get('objectKey'), 'objectKey')
+                if object_key not in targets or object_key in seen:
+                    raise ValueError('对象超出范围或重复')
+                seen.add(object_key)
+                item_reason = _word_text(item.get('reason'), '对象 reason', True)
+                if field == 'excludedObjects':
+                    normalized[field].append(dict(objectKey=object_key, reason=item_reason))
+                    continue
+                subject = _word_text(item.get('subject'), 'subject')
+                expected_name = objects[object_key]['name'] if object_key else ''
+                if subject != expected_name:
+                    raise ValueError('主体名称与对象不一致')
+                normalized[field].append(dict(
+                    objectKey=object_key, subject=expected_name,
+                    materialName=rule['cells'][1],
+                    requirement=_word_text(item.get('requirement'), 'requirement'),
+                    reason=item_reason,
+                ))
+        if applicability != 'APPLICABLE' or not instances or seen != set(targets):
+            normalized.update(action='EXCLUDE', applicability='UNKNOWN',
+                              reason='对象展开不完整或适用性未确认，跳过本规则。',
+                              instances=[], excludedObjects=[])
+        else:
+            normalized['instances'].sort(key=lambda item: targets.index(item['objectKey']))
+            normalized['excludedObjects'].sort(key=lambda item: targets.index(item['objectKey']))
+        result[key] = normalized
+    if set(result) != set(rules):
+        raise ValueError('Word 规则覆盖不完整')
+    return [result[rule['ruleKey']] for rule in bundle['rules']]
+
+
+import re
+
+
+from datetime import datetime, timedelta, timezone
+
+
+CALLBACK_ZONE = timezone(timedelta(hours=8))
+
+
+CALLBACK_ITEM_FIELDS = ('materialName', 'sourceSystem', 'policyBasis', 'publishDate', 'publishDepartment')
+
+
+def callback_time(value):
+    parsed = datetime.fromisoformat(value) if isinstance(value, str) else value
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=CALLBACK_ZONE)
+    return parsed.astimezone(CALLBACK_ZONE)
+
+
+def _callback_iso(value):
+    return value.replace(tzinfo=None).isoformat(timespec='seconds')
+
+
+def _callback_publish_date(value, completed):
+    text = value.strip().rstrip('。.;； ') if isinstance(value, str) else ''
+    try:
+        return _callback_iso(callback_time(text))
+    except ValueError:
+        pass
+    normalized = re.sub(r'\s+', '', text).replace('年', '-').replace('月', '-').replace('日', '')
+    normalized = normalized.replace('/', '-').replace('.', '-').rstrip('-')
+    match = re.fullmatch(r'(\d{4})(?:-(\d{1,2}))?(?:-(\d{1,2}))?', normalized)
+    if match:
+        year, month, day = match.groups()
+        try:
+            return _callback_iso(datetime(int(year), int(month or 1), int(day or 1)))
+        except ValueError:
+            pass
+    return _callback_iso(completed.replace(hour=0, minute=0, second=0, microsecond=0))
+
+
+def build_callback(task_id, status, completed_at, materials=(), error_msg=''):
+    completed = callback_time(completed_at)
+    if status not in ('DONE', 'FAILED'):
+        raise ValueError('无效的回调终态')
+    items = []
+    if status == 'DONE':
+        for material in materials:
+            item = {key: material[key] for key in CALLBACK_ITEM_FIELDS}
+            item['publishDate'] = _callback_publish_date(item['publishDate'], completed)
+            items.append(item)
+    return dict(taskId=task_id, taskStatus=status, generatedAt=_callback_iso(completed),
+                errorMsg=error_msg, checkListItems=items)
+
+
+import json
+
+
+from datetime import datetime, timezone
+
+
+def _refactor_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+
+
+def _requested_rules(data, keys):
+    selected = set(keys)
+    rules = [rule for rule in data['bundle']['rules'] if rule['ruleKey'] in selected]
+    _require(len(rules) == len(keys) <= 20, 'Word 批次规则无效')
+    return rules
+
+
+def _refactor_failure(business, message):
+    result = dict(**{key: business.get(key, '') for key in IDENTITY}, status='FAILED', reason=message)
+    return result, build_callback(result['taskId'], 'FAILED', datetime.now(timezone.utc), error_msg=message)
+
+
+def _decision_rows(value):
+    """读取正文中的决定。空回复和无法解析的批次贡献零条。"""
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith('```') and text.endswith('```'):
+            header, separator, remainder = text.partition('\n')
+            if separator and header.lower().strip() in ('```', '```json'):
+                text = remainder[:-3].strip()
+        try:
+            value = json.loads(text)
+        except ValueError:
+            return
+    if isinstance(value, list):
+        for item in value:
+            yield from _decision_rows(item)
+    elif isinstance(value, dict):
+        if 'ruleKey' in value or 'rowKey' in value:
+            yield value
+        else:
+            for key in ('decisions', 'output', 'answer', 'raw_output'):
+                if key in value:
+                    yield from _decision_rows(value[key])
+                    break
+
+
+def _accepted_word(value, rules, context):
+    rules_by_key = {rule['ruleKey']: rule for rule in rules}
+    accepted = {}
+    for item in _decision_rows(value):
+        key = item.get('ruleKey')
+        if not isinstance(key, str) or key not in rules_by_key or key in accepted:
+            continue
+        try:
+            checked = validate_word([item], {'rules': [rules_by_key[key]]}, context, {})
+        except ValueError:
+            continue
+        accepted[key] = checked[0]
+    return accepted
+
+
+def _partial_output():
+    return dict(ok='yes', needs_match='no', request='', batches=[], answer='', result={}, callbackResult={},
+                **{key: '' for key in (*IDENTITY, 'aspdNm', 'prcsStage', 'replyImageUrl')})
+
+
+def handler(params):
+    data = _load(params.get('state')) or {}
+    business = data.get('businessData', {})
+    out = _partial_output()
+    try:
+        requested = _load(params.get('body'))
+        rules = _requested_rules(data, requested)
+        word_context = data.get('wordContext', data['context'])
+        accepted = _accepted_word(params.get('value'), rules, word_context)
+        out['answer'] = _refactor_json([
+            accepted[rule['ruleKey']] for rule in rules if rule['ruleKey'] in accepted
+        ])
+    except Exception:
+        out['ok'] = 'no'
+        out['result'], out['callbackResult'] = _refactor_failure(business, 'Word 批次输入无效')
+    out['state'] = _refactor_json(data)
+    return out
