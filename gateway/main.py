@@ -158,6 +158,20 @@ def create_app(settings=None, *, run_workflow=None, callback_transport=None, wor
         except Exception:
             return JSONResponse(status_code=503, content={'reply': '材料清单读取失败'})
 
+    @app.post('/v1/grc-checklist-files/content')
+    def read_grc_checklist_file(body: FileContentRequest):
+        store = app.state.rules
+        grc_root = app.state.settings.grc_rules_dir or store.root / 'grc'
+        try:
+            return dict(found=True, **store.grc_file_content(body.fileName, grc_root))
+        except InvalidFileName:
+            return JSONResponse(status_code=422, content={'reply': 'Word 清单文件名无效'})
+        except FileNotFoundError:
+            return dict(found=False)
+        except Exception as error:
+            event('GRC 材料清单读取失败', level=logging.ERROR, error_type=type(error).__name__)
+            return JSONResponse(status_code=503, content={'reply': 'GRC 清单读取失败'})
+
     return app
 
 

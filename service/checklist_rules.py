@@ -22,7 +22,7 @@ TYPE_COLUMN = '适用对象类型'
 RULE_OBJECT_TYPES = frozenset(('通用', '自然人', '机构', '不动产', '动产', '权利'))
 
 
-def build_rule_inventory(snapshots, cancel_check=lambda: False):
+def build_rule_inventory(snapshots, cancel_check=lambda: False, *, grc=False):
     """Return ordered detail rows; ruleKey is a JSON tuple of product and location.
 
     sourcePosition uses one-based table/row positions. cells retain paragraph and
@@ -104,7 +104,7 @@ def build_rule_inventory(snapshots, cancel_check=lambda: False):
                         texts.append('\n'.join(paragraph(p) for p in content))
                     if row_number == 1:
                         column_count = len(texts)
-                        if (column_count not in (5, 6) or texts[0] != '编号'
+                        if (column_count not in ((6,) if grc else (5, 6)) or texts[0] != '编号'
                                 or texts[1] not in ('材料名称', '材料名称或核查事项')
                                 or texts[2:5] != ['提供要求', '适用条件及材料要求', '规程依据']
                                 or (column_count == 6 and texts[5] != TYPE_COLUMN)
@@ -121,22 +121,38 @@ def build_rule_inventory(snapshots, cancel_check=lambda: False):
                         groups.append(dict(sourceRuleId=identifier, title=texts[1], sourcePosition=position))
                     elif len(texts) == column_count and spans == [1] * column_count and texts[1].strip():
                         rule = dict(productName=name,
-                            ruleKey=json.dumps([name, position], ensure_ascii=False, separators=(',', ':')),
+                            ruleKey=json.dumps(['grc', name, position] if grc else [name, position],
+                                               ensure_ascii=False, separators=(',', ':')),
                             sourceRuleId=texts[0].strip() or position, sourcePosition=position,
                             cells=texts[:5], groups=deepcopy(groups), rawMarker=texts[2],
                             kind='CHECK' if '核查项' in texts[2] else 'MATERIAL')
                         if column_count == 6:
                             types = [part.strip() for part in re.split(r'[、，,；;\n]', texts[5].strip())]
-                            if not set(types) <= RULE_OBJECT_TYPES or len(set(types)) != len(types):
+                            if grc:
+                                rule['applicableRoles'] = list(dict.fromkeys(role for role in types if role))
+                            elif not set(types) <= RULE_OBJECT_TYPES or len(set(types)) != len(types):
                                 raise ValueError()
-                            rule['applicableObjectTypes'] = types
+                            else:
+                                rule['applicableObjectTypes'] = types
                         result.append(rule)
                     else:
                         raise ValueError()
             if len(result) == start:
                 raise ValueError()
+            document_context = '\n'.join(context)
+            if grc:
+                reference = re.search(r'^产品编号\s*\d+。依据(.+?)。$', document_context, re.M)
+                date = re.search(r'印发日期\s*(\d{4}年\d{1,2}月\d{1,2}日)', document_context)
+                department = re.search(r'拟稿部门\s*([^。\n]+)', document_context)
             for rule in result[start:]:
-                rule['documentContext'] = '\n'.join(context)
+                rule['documentContext'] = document_context
+                if grc:
+                    rule['policyReference'] = dict(
+                        sourceSystem='GRC',
+                        policyBasis=' '.join(filter(None, (reference[1] if reference else '', rule['cells'][4]))),
+                        publishDate=date[1] if date else '',
+                        publishDepartment=department[1] if department else '',
+                    )
         except (KeyError, TypeError, ValueError, AttributeError, BadZipFile, ET.ParseError, OSError):
             raise RuleInventoryError('清单快照无效或表格无法完整建立索引') from None
     return result

@@ -62,29 +62,46 @@ class RuleStore:
         return dict(name=name, filename=path.name, content=content, raw_bytes=raw,
                     content_hash=hashlib.sha256(raw).hexdigest()), sections
 
-    def file_content(self, filename):
+    def _find_word_file(self, filename):
         if (not isinstance(filename, str) or not filename.strip() or filename in ('.', '..')
                 or any(c in filename for c in '/\\:') or any(ord(c) < 32 for c in filename)):
             raise InvalidFileName('文件名无效')
         for name, path in self._files().items():
             if path.name == filename:
-                try:
-                    snapshot, sections = self._snapshot(name, path)
-                except OSError as error:
-                    raise ValueError('清单读取期间不可用') from error
-                rules = build_rule_inventory([snapshot])
-                for rule in rules:
-                    rule.pop('documentContext', None)
-                categories = []
-                by_path = {(): categories}
-                for path in build_category_catalog([snapshot])[name]:
-                    key = tuple((part['categoryId'], part['categoryName']) for part in path)
-                    children = []
-                    by_path[key[:-1]].append(dict(path[-1], children=children))
-                    by_path[key] = children
-                return dict(fileName=filename, content=snapshot['content'], categories=categories,
-                            rules=rules, sections=sections)
+                return name, path
         raise FileNotFoundError(filename)
+
+    def _file_content(self, name, path, *, grc=False):
+        try:
+            snapshot, sections = self._snapshot(name, path)
+        except OSError as error:
+            raise ValueError('清单读取期间不可用') from error
+        rules = build_rule_inventory([snapshot], grc=grc)
+        for rule in rules:
+            rule.pop('documentContext', None)
+        categories = []
+        by_path = {(): categories}
+        for category in build_category_catalog([snapshot])[name]:
+            key = tuple((part['categoryId'], part['categoryName']) for part in category)
+            children = []
+            by_path[key[:-1]].append(dict(category[-1], children=children))
+            by_path[key] = children
+        return dict(fileName=path.name, content=snapshot['content'], categories=categories,
+                    rules=rules, sections=sections)
+
+    def file_content(self, filename):
+        name, path = self._find_word_file(filename)
+        return self._file_content(name, path)
+
+    def grc_file_content(self, word_filename, grc_root):
+        name, _ = self._find_word_file(word_filename)
+        store = RuleStore(grc_root)
+        path = store.root / f'{name}GRC材料清单.docx'
+        if path.is_symlink():
+            raise ValueError('GRC 规则文件不能使用符号链接')
+        if not path.is_file():
+            raise FileNotFoundError(path.name)
+        return store._file_content(name, path, grc=True)
 
     def bundle(self, names):
         files = self._files()

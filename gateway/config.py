@@ -11,6 +11,7 @@ DEFAULT_CALLBACK_URL = 'http://10.240.184.200:9090/NLSC/LdsAiTaskESBFunctionApi/
 CONFIG_NAMES = {
     'DIFY_API_URL', 'DIFY_API_KEY', 'CALLBACK_URL',
     'IMAGE_PLATFORM_DOWNLOAD_BASE_URL', 'IMAGE_PLATFORM_AU', 'IMAGE_PLATFORM_GATEWAY_URL',
+    'GRC_RULES_DIR',
 }
 # Previously delivered files remain readable during upgrade; obsolete options have no effect.
 LEGACY_NAMES = {
@@ -75,6 +76,7 @@ class Settings:
     image_platform_au: str = field(default='', repr=False)
     callback_url: str = DEFAULT_CALLBACK_URL
     image_platform_gateway_url: str = ''
+    grc_rules_dir: Path | None = None
 
     @classmethod
     def from_env(cls, config_path=None):
@@ -84,7 +86,8 @@ class Settings:
                    image_platform_download_base_url=values.get('IMAGE_PLATFORM_DOWNLOAD_BASE_URL', ''),
                    image_platform_au=values.get('IMAGE_PLATFORM_AU', ''),
                    callback_url=values.get('CALLBACK_URL', '').strip() or DEFAULT_CALLBACK_URL,
-                   image_platform_gateway_url=values.get('IMAGE_PLATFORM_GATEWAY_URL', '').strip())
+                   image_platform_gateway_url=values.get('IMAGE_PLATFORM_GATEWAY_URL', '').strip(),
+                   grc_rules_dir=Path(values['GRC_RULES_DIR']) if values.get('GRC_RULES_DIR') else None)
 
     def require_dify(self):
         import math
