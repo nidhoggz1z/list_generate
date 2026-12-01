@@ -1,5 +1,7 @@
 """Assemble the independent agent2 delivery using only the standard library."""
 import argparse
+import hashlib
+import os
 from pathlib import Path
 import re
 import shutil
@@ -39,15 +41,44 @@ def rule_files(root=ROOT):
     return files
 
 
+def copy_bank_context(root, stage, wheelhouse):
+    wheels = sorted(Path(wheelhouse).glob('*.whl'))
+    if not wheels or any(p.is_symlink() or not p.is_file() for p in wheels):
+        raise ValueError('离线 wheelhouse 为空或包含符号链接')
+    sources = [root / 'Dockerfile.bank', root / '.dockerignore'] + rule_files(root)
+    for directory in ('gateway', 'service'):
+        sources += [p for p in (root / directory).rglob('*') if p.is_file() and
+                    (p.suffix == '.py' or p.name == 'requirements.txt') and
+                    '__pycache__' not in p.parts and not p.name.startswith('._')]
+    for source in sources:
+        copy_bank_file(source, stage / source.relative_to(root))
+    for wheel in wheels:
+        copy_bank_file(wheel, stage / 'offline' / 'wheelhouse' / wheel.name)
+
+
+def copy_bank_file(source, destination):
+    if source.is_symlink() or not source.is_file():
+        raise ValueError('构建输入缺失或包含符号链接：' + str(source))
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, destination)
+
+
+def archive_bank_files(path, stage, prefix, mode):
+    with tarfile.open(path, mode) as archive:
+        for file in sorted(p for p in stage.rglob('*') if p.is_file()):
+            info = archive.gettarinfo(str(file), arcname=prefix + '/' + file.relative_to(stage).as_posix())
+            info.uid = info.gid = 0
+            info.uname = info.gname = ''
+            info.mode = 0o755 if file.suffix == '.sh' else 0o600
+            with file.open('rb') as source:
+                archive.addfile(info, source)
+
+
 def prepare_bank(wheelhouse, version, *, root=ROOT, environment='sit'):
     """Copy an explicit source allowlist plus target wheels; never run Docker."""
     if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}', version):
         raise ValueError('版本号无效')
     environment_config(root, environment)
-    rules = rule_files(root)
-    wheels = sorted(Path(wheelhouse).glob('*.whl'))
-    if not wheels or any(p.is_symlink() or not p.is_file() for p in wheels):
-        raise ValueError('离线 wheelhouse 为空或包含符号链接')
     release = version if environment == 'sit' else environment + '-' + version
     output = root / 'dist' / ('material-checklist-bank-' + release + '.tar.gz')
     if output.exists():
@@ -55,40 +86,61 @@ def prepare_bank(wheelhouse, version, *, root=ROOT, environment='sit'):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.bank-prepare-', dir=output.parent) as temporary:
         stage = Path(temporary) / 'material-checklist-bank'
-        sources = [root / 'Dockerfile.bank', root / '.dockerignore',
-                   root / 'tools' / 'build_k8s_delivery.py']
+        copy_bank_context(root, stage, wheelhouse)
+        sources = [root / 'tools' / 'build_k8s_delivery.py']
         sources += [root / 'deploy' / 'k8s' / name for name in
                     (*SCRIPTS, 'run-all.sh', 'make-package.sh', f'images-{environment}.txt')]
         sources += [root / 'k8s' / environment / name for name in
-                    ('00-namespace.yaml', 'material-checklist.yaml')] + rules
-        for directory in ('gateway', 'service'):
-            sources += [p for p in (root / directory).rglob('*') if p.is_file() and
-                        (p.suffix == '.py' or p.name == 'requirements.txt') and
-                        '__pycache__' not in p.parts and not p.name.startswith('._')]
+                    ('00-namespace.yaml', 'material-checklist.yaml')]
         for source in sources:
-            if source.is_symlink() or not source.is_file():
-                raise ValueError('构建输入缺失或包含符号链接：' + str(source))
-            destination = stage / source.relative_to(root)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, destination)
-        for wheel in wheels:
-            destination = stage / 'offline' / 'wheelhouse' / wheel.name
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(wheel, destination)
+            copy_bank_file(source, stage / source.relative_to(root))
         (stage / 'BANK_VERSION').write_text(version + '\n', encoding='utf-8')
         (stage / 'BANK_ENV').write_text(environment + '\n', encoding='utf-8')
         archive_path = Path(temporary) / output.name
-        with tarfile.open(archive_path, 'w:gz') as archive:
-            for path in sorted(p for p in stage.rglob('*') if p.is_file()):
-                info = archive.gettarinfo(str(path), arcname='material-checklist-bank/' + path.relative_to(stage).as_posix())
-                info.uid = info.gid = 0
-                info.uname = info.gname = ''
-                info.mode = 0o755 if path.suffix == '.sh' else 0o600
-                with path.open('rb') as source:
-                    archive.addfile(info, source)
+        archive_bank_files(archive_path, stage, 'material-checklist-bank', 'w:gz')
         archive_path.replace(output)
         output.chmod(0o600)
     print('上传到目标环境构建机的准备包：' + str(output))
+    return output
+
+
+def prepare_bank_release(wheelhouse, tag, rp):
+    """Package the source and entry point expected by the loan-assistant runner."""
+    if not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}', tag):
+        raise ValueError('发布 tag 无效')
+    if not re.fullmatch(r'[a-z0-9][a-z0-9._:-]*(/[a-z0-9][a-z0-9._-]*)+', rp):
+        raise ValueError('仓库前缀无效')
+    output_dir = ROOT / 'dist' / 'bank-release' / rp.split('/', 1)[0].replace(':', '_')
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output = output_dir / f'bank-prep-material-checklist-{tag}.tar.gz'
+    if output.exists():
+        raise ValueError(f'准备包已存在：{output}')
+    with tempfile.TemporaryDirectory(prefix='.bank-release-', dir=output_dir) as temporary:
+        work = Path(temporary)
+        context = work / 'context'
+        payload = work / 'payload'
+        copy_bank_context(ROOT, context, wheelhouse)
+        grc_files = sorted(p for p in (ROOT / 'GRC材料清单').glob('*GRC材料清单.docx')
+                           if not p.name.startswith(('~$', '._')))
+        if not grc_files:
+            raise ValueError('缺少 GRC 材料清单')
+        for source in grc_files:
+            copy_bank_file(source, context / 'rules' / 'grc' / source.name)
+        runner_entry = 'scripts/bank-release.sh'
+        copy_bank_file(ROOT / 'deploy/k8s/bank-release.sh', payload / runner_entry)
+        archive_bank_files(payload / 'source.tar', context, 'source/material-checklist', 'w')
+        (payload / 'manifest.txt').write_text(
+            f'format=bank-release-v2\nkind=prep\ntag={tag}\nrp={rp}\n'
+            'services=material-checklist\nfrontend=no\nextras=none\n', encoding='utf-8')
+        (payload / 'checksums.txt').write_text(''.join(
+            f'{hashlib.sha256((payload / name).read_bytes()).hexdigest()}  {name}\n'
+            for name in ('manifest.txt', runner_entry, 'source.tar')), encoding='utf-8')
+        archive = work / output.name
+        archive_bank_files(archive, payload, 'bank-release', 'w:gz')
+        archive.chmod(0o600)
+        os.link(archive, output)
+    print(f'准备包：{output}')
+    print(f'SHA256: {hashlib.sha256(output.read_bytes()).hexdigest()}')
     return output
 
 
@@ -163,6 +215,8 @@ if __name__ == '__main__':
     parser.add_argument('--check-config', action='store_true')
     parser.add_argument('--environment', choices=('sit', 'pi', 'uat', 'prod'), default='sit')
     parser.add_argument('--prepare-bank', action='store_true')
+    parser.add_argument('--prepare-bank-release', action='store_true')
+    parser.add_argument('--rp')
     parser.add_argument('--wheelhouse', type=Path)
     parser.add_argument('--image', type=Path)
     parser.add_argument('--version')
@@ -174,7 +228,10 @@ if __name__ == '__main__':
         rule_files()
     elif args.prepare_bank and args.wheelhouse and args.version:
         prepare_bank(args.wheelhouse, args.version, environment=args.environment)
+    elif args.prepare_bank_release and args.wheelhouse and args.version and args.rp:
+        prepare_bank_release(args.wheelhouse, args.version, args.rp)
     elif args.image and args.version:
         build(args.image, args.version, environment=args.environment)
     else:
-        parser.error('需要 --check-rules、--prepare-bank --wheelhouse --version，或 --image --version')
+        parser.error('需要 --check-rules、--prepare-bank --wheelhouse --version、'
+                     '--prepare-bank-release --wheelhouse --version --rp，或 --image --version')

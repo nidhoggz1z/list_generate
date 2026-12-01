@@ -11,7 +11,11 @@
 !rules/
 !rules/*.docx
 !rules/*.xlsx
+!rules/grc/
+!rules/grc/*.docx
 rules/~$*
 rules/._*
+rules/grc/~$*
+rules/grc/._*
 **/__pycache__
 **/*.pyc

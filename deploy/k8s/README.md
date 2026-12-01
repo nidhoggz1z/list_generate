@@ -66,4 +66,27 @@ bash run-all.sh
 
 本次 PI 的构建和部署都在 `10.240.24.11`，无需到 11.33 构建。构建脚本只使用已加载的本地麒麟基座，缺失时停止；`BANK_BASE` 默认值中的 10.208.11.33 是镜像标签的一部分，不代表执行机器。若本地基座名称不同，通过 `BANK_BASE=<完整镜像名>` 覆盖。
 
+## 使用 loan-assistant 的 runner 发布材料清单镜像
+
+在联网机准备对应 Harbor 的源码包。仓库前缀和镜像 tag 写入包内清单。
+
+```bash
+# 11.33
+bash deploy/k8s/bank-release.sh prepare --tag v1
+# 24.11
+bash deploy/k8s/bank-release.sh prepare --tag v1 --rp 10.240.24.11/agents/shb
+```
+
+把 `dist/bank-release/<Harbor IP>/bank-prep-material-checklist-<tag>.tar.gz` 上传到对应环境，使用现场的 `loan-assistant/scripts/bank-release-runner.sh`。运行账号需要 Docker 权限和目标 Harbor 的推送权限。
+
+```bash
+bash bank-release-runner.sh publish bank-prep-material-checklist-v1.tar.gz
+```
+
+如果 runner 工作目录已有 loan-assistant 的 `builds/v1`，发布前执行 `bash bank-release-runner.sh configure --work-dir "$HOME/bank-release-material-checklist"`，为材料清单保留独立的构建记录。该设置会用于之后运行的 runner 命令，回到 loan-assistant 发布时切回原工作目录。
+
+目标机需预先加载 Linux amd64 的麒麟 Python 3.12 基座。默认使用 `10.208.11.33/k8s/kylinv10sp3-python312-ssh:latest`。现场基座标签不同时，通过 `BANK_BASE` 指定本地完整镜像名。将 `publish` 换为 `build` 可以先验证离线构建。
+
+镜像内的 Word 清单和话术库在 `/app/rules`，GRC 清单在 `/app/rules/grc`。K8s 上线时将工作负载的 `image` 更新为 `<Harbor IP>/agents/shb/material-checklist-dify:<tag>`。如果工作负载将外部目录挂载到 `/app/rules`，要从该挂载目录提供 `grc/`，或将 `GRC_RULES_DIR` 配置为实际挂载的 GRC 清单目录。
+
 本次 PI 的源码准备包和统一部署物料不要求 `.sha256`、`SHA256SUMS` 或手工 SHA256 校验步骤；直接解压构建，保留脚本内部规则/配置摘要及压缩包完整性检查。
