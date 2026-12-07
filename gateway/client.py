@@ -9,6 +9,9 @@ from .images import ImageDownloadError, TaskImages
 from .service_log import event
 
 
+NO_MATERIALS_MESSAGE = '请核查产品是否在产品库中，若在请重新生成，大模型存在波动。'
+
+
 class WorkflowError(Exception):
     """A safe error message; raw HTTP/provider responses never leave the client."""
 
@@ -88,11 +91,13 @@ class DifyClient:
                     raise WorkflowError(f'HiAgent 工作流未成功完成（{status}）')
                 raise WorkflowError('HiAgent 响应中的工作流状态无效')
             output = run.get('output')
-            if not isinstance(output, str) or not output.strip():
+            if output is None or (isinstance(output, str) and not output.strip()):
+                raise WorkflowError(NO_MATERIALS_MESSAGE)
+            if not isinstance(output, str):
                 raise WorkflowError('HiAgent 响应缺少有效的 output 字符串')
             outputs = json.loads(output)
             if outputs is None:
-                raise WorkflowError('HiAgent 未返回工作流结果（output 为 null）')
+                raise WorkflowError(NO_MATERIALS_MESSAGE)
             if not isinstance(outputs, dict) or not all(
                     isinstance(outputs.get(key), dict) for key in ('result', 'callbackResult')):
                 raise WorkflowError('HiAgent 缺少完整业务结果')

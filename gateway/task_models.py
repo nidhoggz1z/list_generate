@@ -161,6 +161,7 @@ class MaterialItem(ProductNameFreeOutput):
     itemId: Annotated[str, StringConstraints(pattern=r'^R[0-9]{4,}$')]
     itemType: Literal['MATERIAL']
     materialName: str
+    materialOwner: str | None = Field(default=None, exclude_if=lambda value: value is None)
     sourceSystem: Annotated[str, StringConstraints(min_length=1)]
     policyBasis: str
     publishDate: Annotated[str, StringConstraints(min_length=1)]

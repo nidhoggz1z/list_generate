@@ -527,11 +527,15 @@ class DifyClientTests(unittest.IsolatedAsyncioTestCase):
         from gateway.result_format import build_callback
         from gateway.worker import validate_outputs
         request = business()
-        reason = '未生成适用材料'
-        result = {key: request[key] for key in ('bsnEvtId','userNo','taskId')}
-        result.update(status='FAILED', reason=reason)
-        flat = build_callback(request['taskId'], 'FAILED', '2026-11-06T08:05:30', error_msg=reason)
-        self.assertEqual(validate_outputs(request, dict(result=result, callbackResult=flat)), (None, flat))
+        for reason, display_reason in (
+                ('未生成适用材料', '请核查产品是否在产品库中，若在请重新生成，大模型存在波动。'),
+                ('Word 或话术结果合并失败', 'Word 或话术结果合并失败')):
+            with self.subTest(reason=reason):
+                result = {key: request[key] for key in ('bsnEvtId','userNo','taskId')}
+                result.update(status='FAILED', reason=reason)
+                flat = build_callback(request['taskId'], 'FAILED', '2026-11-06T08:05:30', error_msg=reason)
+                self.assertEqual(validate_outputs(request, dict(result=result, callbackResult=flat)),
+                                 (None, dict(flat, errorMsg=display_reason)))
 
     async def test_sync_transport_and_invalid_results_are_failures(self):
         from gateway.client import DifyClient, WorkflowError
@@ -540,7 +544,10 @@ class DifyClientTests(unittest.IsolatedAsyncioTestCase):
             (404, {'message': 'sensitive upstream detail'}, 'HTTP 404'),
             (200, {'status': 'failed', 'message': 'sensitive upstream detail'}, 'failed'),
             (200, {'status': 'processing'}, 'processing'),
-            (200, {'runId': 'RUN-empty', 'nodes': {}, 'steps': [], 'output': 'null'}, 'output 为 null'),
+            (200, {'runId': 'RUN-empty', 'nodes': {}, 'steps': [], 'output': 'null'}, '请核查产品是否在产品库中，若在请重新生成，大模型存在波动。'),
+            (200, {'status': 'success', 'output': None}, '请核查产品是否在产品库中，若在请重新生成，大模型存在波动。'),
+            (200, {'status': 'success', 'output': ' '}, '请核查产品是否在产品库中，若在请重新生成，大模型存在波动。'),
+            (200, {'status': 'success', 'output': []}, '缺少有效的 output'),
             (200, {'status': 'success', 'output': 'sensitive non-JSON output'}, 'JSON'),
             (200, {'status': 'success', 'output': '{"result":{}}'}, '完整业务结果'),
         ]

@@ -1,12 +1,14 @@
 """FIFO consumers. Older generations keep running but cannot publish."""
 import asyncio
+from collections import Counter
 from copy import deepcopy
 from datetime import datetime
+import json
 import logging
 import sqlite3
 from time import perf_counter
 
-from .client import WorkflowError
+from .client import NO_MATERIALS_MESSAGE, WorkflowError
 from .config import TASK_BUDGET_SECONDS
 from .material_tree import iter_materials
 from .result_format import build_callback
@@ -55,11 +57,28 @@ def validate_outputs(record, outputs):
             dict(item, publishDate=item['publishDate'].replace('T', ' ', 1))
             for item in expected['checkListItems']
         ]
-        if callback not in (expected, expected_with_spaces):
+        if callback not in (expected, expected_with_spaces) and not (
+                expected['checkListItems']
+                and all('materialOwner' in item for item in expected['checkListItems'])
+                and any(same_callback_rows(callback, candidate) for candidate in (expected, expected_with_spaces))):
             raise ValueError()
+        if stored is None and callback['errorMsg'] == '未生成适用材料':
+            callback = dict(callback, errorMsg=NO_MATERIALS_MESSAGE)
         return stored, callback
     except (ValueError, TypeError, KeyError, AttributeError):
         raise WorkflowError('工作流双格式结果无效或不一致') from None
+
+
+def same_callback_rows(callback, expected):
+    # Directory traversal and the global display order can differ within a category.
+    if set(callback) != set(expected) or any(
+            callback[key] != expected[key] for key in expected if key != 'checkListItems'):
+        return False
+    if not isinstance(callback['checkListItems'], list):
+        return False
+    return Counter(json.dumps(item, sort_keys=True) for item in callback['checkListItems']) == Counter(
+        json.dumps(item, sort_keys=True) for item in expected['checkListItems']
+    )
 
 
 class TaskWorker:

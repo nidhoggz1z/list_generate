@@ -1,0 +1,328 @@
+"""HiAgent 完整代码。输入 context=match_context，matches=模型 raw_output。
+输出 phrase_result 绑定最终合并节点的 value，report 用于检查跳过原因。
+固定话术库修改后需复核 KNOWN_ROWS，不能靠行号套用旧材料策略。
+"""
+
+import hashlib
+import json
+import re
+from copy import deepcopy
+
+
+KNOWN_ROWS = {
+    'row:2': {'signature': 'ac7c784de15e061df5722a584af3181fee6e77b75519094102d4e52f90d69cb7', 'profile': 'borrower'},
+    'row:3': {'signature': 'd9223cf3c96375b23339aa12e9655474f77e2846dbdc70098df49c4ccce8a31a', 'profile': 'borrower'},
+    'row:4': {'signature': '266480e48baa5e7f983e5df72e869b7900ac9683c6c198e941e1f9856ea2cb83', 'profile': 'enterprise_guarantee'},
+    'row:5': {'signature': 'f9f431898dd9fd184da05260b0f4d445a5eb6709334adbcfb74868a54f51e755', 'profile': 'enterprise_guarantee'},
+    'row:6': {'signature': '1cc9414a002697fcaa23090f3303dc7cb9f42671edf130aa95ba42971807424b', 'profile': 'personal_guarantee'},
+    'row:7': {'signature': 'fb7ca5fd01ab94cff2e2f31c127ab021a3d63deb700f64863767ce921c501d9a', 'profile': 'enterprise_mortgage'},
+    'row:8': {'signature': 'c3adc4245dbf024a0db2e8ad5d43112d65ac0023213ef11c7f634c25c5c4f3b9', 'profile': 'enterprise_mortgage'},
+    'row:9': {'signature': 'fcac968b77c2a1ba7b681e46642622a22ecb251bd75f4ada82de6f9275a29da6', 'profile': 'borrower'},
+    'row:10': {'signature': 'aeea7eb7d30e5ebb8c1184ec18f60e41e0ff2fe29d4cf1f3709f6244cc60c402', 'profile': 'enterprise_pledge'},
+    'row:11': {'signature': 'd46c5d903ad0af650ed0891f7430d921c2832704bb91f1b4333cbfc9a94221b9', 'profile': 'personal_mortgage'},
+    'row:12': {'signature': '60e19fae4e66c0372b0c313d5900285a81e4c76203edb7113327e4129f3747df', 'profile': 'borrower'},
+    'row:13': {'signature': '1ddce39ec26593494a5b20b0ae8a54bfc933de8067cb12f570989e0257334836', 'profile': 'borrower'},
+    'row:14': {'signature': 'aeca017a5ff26bbbdcb1a82b362c02882936181079ad8b356e5e059c829e8b37', 'profile': 'borrower'},
+    'row:15': {'signature': 'c0aacd125bc06eb130e7509c7c4c5d1cc2fcdac947127f8891b3a5f675d4a9c9', 'profile': 'borrower'},
+    'row:16': {'signature': '32cc11cd09dde8b819c2c903ff284843f471b7fada6aa7a70d5fc81862c09e1c', 'profile': 'borrower'},
+    'row:17': {'signature': 'f886f54611800362309009ebd716b976574158f5641707503150b7771ba87824', 'profile': 'borrower'},
+    'row:18': {'signature': '878b521661cf7852288987896aaf568aaf9618d8c105ed2dd31e898114cba147', 'profile': 'borrower'},
+    'row:19': {'signature': 'fe5cb69510c0e0dff84f07770c665c3f27cdf0e3066932b9a86844b2e4baaa20', 'profile': 'borrower'},
+    'row:20': {'signature': '26804140f88808facb29328bff71afcbfb6332cc333fcced4e4ec077bed7bda6', 'profile': 'borrower'},
+}
+
+
+def _object(value, label):
+    if isinstance(value, str):
+        value = json.loads(value)
+    if not isinstance(value, dict):
+        raise ValueError(label + "必须是对象")
+    return deepcopy(value)
+
+
+def _signature(row):
+    value = [row["phrase"], [(m["materialKey"], m["name"], m["context"]) for m in row["materials"]]]
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def _valid_match(item, decision):
+    if not isinstance(item, dict) or set(item) != {"rowKey", "quote", "subjects", "amounts", "times"}:
+        return False
+    quote = item["quote"]
+    if not isinstance(item["rowKey"], str) or not isinstance(quote, str) or not quote.strip() or quote not in decision:
+        return False
+    roles = {"借款人", "企业保证人", "个人保证人", "抵押人", "出质人", "配偶", "押品", "产品"}
+    if not isinstance(item["subjects"], list):
+        return False
+    for subject in item["subjects"]:
+        if (not isinstance(subject, dict) or set(subject) != {"name", "role"}
+                or not isinstance(subject["name"], str) or not subject["name"]
+                or subject["name"] not in quote or not isinstance(subject["role"], str)
+                or subject["role"] not in roles):
+            return False
+    for field, label in (("amounts", "purpose"), ("times", "event")):
+        if not isinstance(item[field], list):
+            return False
+        for parameter in item[field]:
+            if not isinstance(parameter, dict) or set(parameter) != {"subject", label, "value"}:
+                return False
+            if any(not isinstance(value, str) for value in parameter.values()):
+                return False
+            if not parameter["value"].strip() or parameter["value"] not in quote:
+                return False
+            if parameter["subject"] and parameter["subject"] not in quote:
+                return False
+    return True
+
+
+def _names(obj):
+    return {obj.get("name", ""), *obj.get("aliases", [])} - {""}
+
+
+def _facts(obj, context, words):
+    return [fact for fact in context["facts"]
+            if fact.get("objectKey") == obj["objectKey"] and fact.get("present")
+            and not fact.get("negated") and any(word in fact.get("name", "") for word in words)]
+
+
+def _marriage(obj, context):
+    for fact in _facts(obj, context, ("婚姻",)):
+        value = fact.get("value", "")
+        if value in ("未婚", "单身", "离异", "离婚", "丧偶"):
+            return "single"
+        if value == "已婚":
+            return "married"
+    return ""
+
+
+def _related_person(obj, field, objects, context):
+    names = {fact.get("value") for fact in _facts(obj, context, (field,))}
+    found = [person for person in objects if person["productName"] == obj["productName"]
+             and _names(person) & names]
+    return found[0] if len(found) == 1 else None
+
+
+def _eligible_directory(title, stage):
+    directory = set(re.findall(r"签约|放款", title.replace("放贷", "放款")))
+    requested = set(re.findall(r"签约|放款", stage.replace("放贷", "放款")))
+    return not directory or not requested or bool(directory & requested)
+
+
+def _location(material, product, request):
+    stage = request.get("businessData", {}).get("prcsStage", "")
+    words = [rule for rule in request["rules"] if rule["productName"] == product
+             and rule["cells"][1] == material["name"]
+             and (not rule.get("groups") or _eligible_directory(rule["groups"][0]["title"], stage))]
+    if len(words) == 1:
+        return words[0]["ruleKey"], [group["sourceRuleId"] for group in words[0].get("groups", [])]
+    if len(words) > 1:
+        return None
+    # 只有唯一适用的一级目录时才接纳 Excel 独有材料，避免猜目录。
+    roots = [path for path in request["categoryCatalog"].get(product, [])
+             if len(path) == 1 and _eligible_directory(path[0]["categoryName"], stage)]
+    if len(roots) == 1:
+        return "", [roots[0][0]["categoryId"]]
+    return None
+
+
+def _owners(item, profile, product, objects):
+    available = [obj for obj in objects if obj["productName"] == product]
+    if profile == "borrower":
+        names = [s["name"] for s in item["subjects"] if s["role"] == "借款人"]
+        candidates = [obj for obj in available if obj["kind"] == "customer"]
+        if names:
+            candidates = [obj for obj in candidates if any(name in _names(obj) for name in names)]
+        return candidates if len(candidates) == 1 else []
+    if profile.endswith("guarantee"):
+        roles = {"企业保证人"} if profile.startswith("enterprise") else {"个人保证人"}
+    else:
+        roles = {"抵押人"} if profile.endswith("mortgage") else {"出质人"}
+    found = {}
+    for subject in item["subjects"]:
+        if subject["role"] not in roles:
+            continue
+        candidates = [obj for obj in available if obj["kind"] != "collateral"
+                      and subject["name"] in _names(obj)]
+        if len(candidates) == 1:
+            found[candidates[0]["objectKey"]] = candidates[0]
+    return list(found.values())
+
+
+def _assets(item, owners, product, objects):
+    names = [s["name"] for s in item["subjects"] if s["role"] == "押品"]
+    candidates = [obj for obj in objects if obj["productName"] == product and obj["kind"] == "collateral"]
+    if names:
+        return [obj for obj in candidates if any(name in _names(obj) for name in names)]
+    # 父子关系明确的押品可以沿用；不按“全产品恰好一个押品”猜测所属人。
+    owner_keys = {obj["objectKey"] for obj in owners}
+    return [obj for obj in candidates if obj.get("parentKey") in owner_keys]
+
+
+def _targets(material, owner, assets, objects, context, item, profile):
+    name = material["name"]
+    target = owner
+    if name.startswith("法定代表人"):
+        target = _related_person(owner, "法定代表人姓名", objects, context)
+        if target is None:
+            return [], "缺少可关联的法定代表人对象"
+
+    if "上市公司公告" in name:
+        values = [f.get("value", "") for f in _facts(owner, context, ("上市",))]
+        if not any(value in ("是", "上市", "上市公司", "已上市", "true") for value in values):
+            return [], "未确认该主体为上市公司"
+    if "普惠业务利率审批单" in name:
+        values = [owner["productName"], *[f.get("value", "") for f in _facts(owner, context, ("普惠", "业务类型"))]]
+        if not any("普惠" in value for value in values):
+            return [], "未确认属于普惠业务"
+
+    if "及配偶" in name:
+        marriage = _marriage(target, context)
+        exempt = any(f.get("value") in ("是", "免配偶", "无需配偶")
+                     for f in _facts(target, context, ("配偶豁免",)))
+        if marriage == "single" or exempt:
+            return [target], "仅该主体本人，配偶部分不适用"
+        spouse = _related_person(target, "配偶姓名", objects, context)
+        if marriage == "married" and spouse is not None:
+            return [target, spouse], ""
+        return [], "缺少明确的婚姻或配偶对象关联"
+    if "婚姻证明/单身证明" in name and not _marriage(target, context):
+        return [], "缺少婚姻状态，无法选择婚姻或单身证明"
+
+    collateral_material = "抵质押物资料" in material.get("context", "") or "保险保单" in name
+    if collateral_material:
+        if not assets:
+            return [], "缺少与命中安排关联的押品对象"
+        if "保险保单" in name:
+            assets = [obj for obj in assets if any(
+                f.get("value", "") and "如需" not in f["value"]
+                and f["value"] not in ("否", "无需", "不需要", "无")
+                for f in _facts(obj, context, ("保险要求", "投保要求", "是否投保")))]
+        if "结算登记中心登记" in name:
+            assets = [obj for obj in assets if any(
+                "债券" in f.get("value", "") or "流通股" in f.get("value", "")
+                for f in _facts(obj, context, ("押品类型",)))]
+        return assets, "押品附加条件未确认" if not assets else ""
+    return [target], ""
+
+
+AMOUNT_FIELDS = {'金额': '金额', '合同金额': '金额', '贷款金额': '金额', '授信金额': '授信金额',
+                 '担保金额': '担保金额', '保证金额': '担保金额'}
+TIME_FIELDS = {'期限': '期限', '授信期限': '期限', '贷款期限': '期限', '担保期限': '担保期限'}
+APPROVAL_LIMITS = ('不低于', '不超过', '不得超过', '不少于', '不多于', '至少', '至多')
+
+
+def _effective_parameter(parameter, label, obj, context, quote):
+    original = parameter['value']
+    field = (AMOUNT_FIELDS if label == 'purpose' else TIME_FIELDS).get(parameter[label])
+    if not field:
+        return original
+    # In an explicit limit the value is an approval condition, not a reported amount.
+    if any(qualifier in before[-10:] for before in quote.split(original)[:-1] for qualifier in APPROVAL_LIMITS):
+        return original
+    values = [fact['value'] for fact in context['facts']
+              if fact['objectKey'] == obj['objectKey'] and fact['name'] == field and fact['present']
+              and not fact['negated'] and fact.get('origin') == 'JSON']
+    return str(values[0]) if len(values) == 1 else original
+
+
+def _requirement(obj, item, note, owner_count, context):
+    parts = [note] if note else []
+    for field, label in (("amounts", "purpose"), ("times", "event")):
+        for parameter in item[field]:
+            if parameter["subject"] in _names(obj) or (not parameter["subject"] and owner_count == 1):
+                effective = _effective_parameter(parameter, label, obj, context, item['quote'])
+                value = (parameter[label] + "：" if parameter[label] else "") + effective
+                if value not in parts:
+                    parts.append(value)
+    return "；".join(parts)
+
+
+def handler(params):
+    context = _object(params.get("context"), "context")
+    request = context["request"]
+    decision = context["approvalDecision"]
+    report = {"matchesAccepted": 0, "instancesGenerated": 0, "skipped": []}
+
+    def skip(row, material, reason):
+        report["skipped"].append({"rowKey": row, "materialKey": material, "reason": reason})
+
+    try:
+        result = _object(params.get("matches"), "matches")
+        matches = result.get("matches")
+        if not isinstance(matches, list):
+            raise ValueError("模型输出缺少 matches 数组")
+    except (ValueError, TypeError):
+        skip("", "", "模型回复为空或不是有效的 matches 对象")
+        return {"phrase_result": '{"decisions":[]}', "report": report}
+
+    rows = {row["rowKey"]: row for row in request["phraseRules"]}
+    products = [p["productName"] for p in request["approval"]["products"]]
+    resolved = request["resolvedContext"]
+    objects = [obj for obj in resolved["objects"] if obj.get("present")]
+    decisions = {}
+    for item in matches:
+        if not _valid_match(item, decision):
+            skip("", "", "命中格式、证据或参数无法核对")
+            continue
+        key = item["rowKey"]
+        row = rows.get(key)
+        policy = KNOWN_ROWS.get(key)
+        if row is None or policy is None or _signature(row) != policy["signature"]:
+            skip(key, "", "话术或材料库版本未配置，请复核固定规则")
+            continue
+        if item["quote"] not in request["approval"]["text"]:
+            skip(key, "", "证据无法在完整批复中核对")
+            continue
+        explicit_products = {s["name"] for s in item["subjects"] if s["role"] == "产品"}
+        matched_products = [name for name in products if not explicit_products or name in explicit_products]
+        row_decision = decisions.setdefault(key, {"rowKey": key, "scope": "EXPLICIT" if explicit_products else "COMMON",
+                                                   "matches": [], "products": []})
+        if explicit_products:
+            row_decision["scope"] = "EXPLICIT"
+        generated = False
+        for product in matched_products:
+            owners = _owners(item, policy["profile"], product, objects)
+            if not owners:
+                skip(key, "", "无法唯一关联命中主体与现有对象")
+                continue
+            assets = _assets(item, owners, product, objects)
+            output_product = next((p for p in row_decision["products"] if p["productName"] == product), None)
+            if output_product is None:
+                output_product = {"productName": product, "materials": [
+                    {"materialKey": material["materialKey"], "applicability": "UNKNOWN",
+                     "categoryPath": [], "instances": []} for material in row["materials"]]}
+                row_decision["products"].append(output_product)
+            for material, output_material in zip(row["materials"], output_product["materials"]):
+                location = _location(material, product, request)
+                if location is None:
+                    skip(key, material["materialKey"], "Word 规则或目标目录不能唯一确定")
+                    continue
+                word_key, path = location
+                for owner in owners:
+                    targets, note = _targets(material, owner, assets, objects, resolved, item, policy["profile"])
+                    if not targets:
+                        skip(key, material["materialKey"], note)
+                    for obj in targets:
+                        requirement = _requirement(obj, item, note, len(owners), resolved)
+                        existing = next((i for i in output_material["instances"]
+                                         if i["objectKey"] == obj["objectKey"] and i["wordRuleKey"] == word_key), None)
+                        if existing is None:
+                            output_material["instances"].append({
+                                "objectKey": obj["objectKey"], "subject": obj["name"],
+                                "materialName": material["name"], "requirement": requirement,
+                                "wordRuleKey": word_key,
+                            })
+                            report["instancesGenerated"] += 1
+                        elif requirement and requirement not in existing["requirement"]:
+                            existing["requirement"] = "；".join(filter(None, (existing["requirement"], requirement)))
+                        output_material["applicability"] = "APPLICABLE"
+                        output_material["categoryPath"] = path
+                        generated = True
+        if generated:
+            evidence = {"page_number": 1, "quote": item["quote"]}
+            if evidence not in row_decision["matches"]:
+                row_decision["matches"].append(evidence)
+            report["matchesAccepted"] += 1
+    accepted = [d for d in decisions.values() if d["matches"] and any(
+        m["instances"] for product in d["products"] for m in product["materials"])]
+    return {"phrase_result": json.dumps({"decisions": accepted}, ensure_ascii=False), "report": report}

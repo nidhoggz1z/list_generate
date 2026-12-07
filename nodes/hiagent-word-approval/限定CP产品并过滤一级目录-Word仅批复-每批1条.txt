@@ -12,7 +12,8 @@ ALIASES = {'担保': '担保方式', '额度': '金额', '借款人名称': '客
            'cstNm': '客户名称', 'gnrNm': '担保人姓名', 'subcontractNum': '从合同编号',
            'cltlTp': '押品类型', 'cltlNm': '押品名称', 'ctrTamt': '金额',
            'ccy': '币种', 'contractNum': '主合同编号', 'grtstlRcmbNm': '担保方式',
-           'primGrtstlNm': '担保方式'}
+           'primGrtstlNm': '主担保方式', '合同金额': '金额', '担保人名称': '担保人姓名',
+           '授信期限': '期限', '贷款期限': '期限'}
 
 
 IDENTITIES = {'客户名称': 'customer', '担保人姓名': 'guarantor',
@@ -26,14 +27,23 @@ NESTED = {'subcontracts', 'jntGnrInfs', 'SubcontractCollateralRels'}
 ROLES = {'guarantor': '担保人', 'jointGuarantor': '共同担保人',
          'subcontract': '从合同', 'collateral': '押品'}
 
+LIST_FIELDS = {'jointGuarantor': 'jntGnrInfs', 'collateral': 'SubcontractCollateralRels'}
+
+CP_OBJECT_TYPES = {
+    '自然人': '自然人', '个人': '自然人', '机构': '机构', '企业': '机构',
+    '不动产': '不动产', '房产': '不动产', '房屋': '不动产', '厂房': '不动产', '土地使用权': '不动产',
+    '动产': '动产', '车辆': '动产', '设备': '动产', '船舶': '动产', '存货': '动产',
+    '权利': '权利', '应收账款': '权利', '股权': '权利', '知识产权': '权利', '存单': '权利',
+}
+
 
 def _resolve_material_facts(approval, business_data, cancel_check=lambda: False):
     """Return products, effective facts and ordered objects with parentKey links.
 
     JSON paths identify objects even without names/IDs. Unscoped JSON objects
     apply to every PDF product (user decision 2026-10-23). PDF product scopes
-    stay separate; empty PDF product applies globally. Within a scope, later
-    present facts win in page/record order; absent facts never erase a value.
+    stay separate; empty PDF product applies globally. CP facts have priority.
+    A supplied CP list defines membership, while PDF facts can fill missing fields.
     Raw code/extension fields remain opaque. Inputs are never mutated.
     """
     def check():
@@ -65,7 +75,17 @@ def _resolve_material_facts(approval, business_data, cancel_check=lambda: False)
     all_facts, all_objects = [], []
     for product in names:
         check()
-        objects, resolved, scopes = [], {}, {}
+        objects, resolved, scopes, supplied_by_parent = [], {}, {}, {}
+        subcontracts = business.get('subcontracts')
+        supplied_lists = set()
+        if isinstance(subcontracts, list):
+            supplied_lists.add('subcontract')
+            if not subcontracts or any(sub.get('gnrNm', '').strip() or sub.get('gnrId', '').strip()
+                                       for sub in subcontracts):
+                supplied_lists.add('guarantor')
+            for kind, field in LIST_FIELDS.items():
+                if not subcontracts or any(isinstance(sub.get(field), list) for sub in subcontracts):
+                    supplied_lists.add(kind)
 
         def new_object(kind, path, name='', parent='', aliases=()):
             obj = dict(objectKey=f'{names.index(product)}:{path}', productName=product,
@@ -76,15 +96,21 @@ def _resolve_material_facts(approval, business_data, cancel_check=lambda: False)
             objects.append(obj)
             return obj
 
-        def put(name, value, obj, source, origin='JSON', present=True, negated=False, page=None):
+        def put(name, value, obj, source, origin='JSON', present=True, negated=False, page=None, types=()):
             name = ALIASES.get(name, name)
             key = (obj['objectKey'], name)
-            if not present and key in resolved and resolved[key]['present']:
-                return
+            previous = resolved.get(key)
+            if previous and previous['present']:
+                if not present:
+                    return
+                if origin == 'PDF' and previous['origin'] == 'JSON':
+                    if not negated and value == previous['value'] and not previous['objectTypes']:
+                        previous['objectTypes'] = list(types)
+                    return
             fact = dict(name=name, value=deepcopy(value), present=present, negated=negated,
                         state='unknown' if not present else 'explicit-negative' if negated else 'present',
                         origin=origin, source=source, page_number=page, productName=product,
-                        subject=obj['name'], objectKey=obj['objectKey'])
+                        subject=obj['name'], objectKey=obj['objectKey'], objectTypes=list(types))
             resolved[key] = fact
             if name in ('客户名称', '担保人姓名', '共同担保人姓名', '押品名称', '从合同编号') and present and not negated:
                 obj['name'] = value
@@ -97,25 +123,33 @@ def _resolve_material_facts(approval, business_data, cancel_check=lambda: False)
                 if (key in NESTED or value is None or isinstance(value, str) and not value.strip()
                         or value == [] or value == {}):
                     continue
-                put((renames or {}).get(key, key), value, obj, f'{path}.{key}')
+                field = (renames or {}).get(key, key)
+                field_type = CP_OBJECT_TYPES.get(value.strip()) if isinstance(value, str) and (
+                    field in ('cltlTp', '押品类型', '对象类型', '客户类型', '主体类型', '担保人类型')
+                ) else None
+                put(field, value, obj, f'{path}.{key}', types=[field_type] if field_type else [])
 
         customer = new_object('customer', '$', business.get('cstNm', ''), aliases=[business.get('cstId', ''), '借款人', '客户', ''])
         json_fields(business, customer, '$')
-        for i, sub in enumerate(business.get('subcontracts', [])):
+        for i, sub in enumerate(subcontracts or []):
             check()
             path = f'$.subcontracts[{i}]'
             parent = new_object('subcontract', path, sub.get('subcontractNum', ''), customer['objectKey'])
+            held = supplied_by_parent[parent['objectKey']] = {
+                kind for kind, field in LIST_FIELDS.items() if isinstance(sub.get(field), list)
+            }
             json_fields({k: v for k, v in sub.items() if k not in ('gnrNm', 'gnrId')}, parent, path)
             if sub.get('gnrNm', '').strip() or sub.get('gnrId', '').strip():
+                held.add('guarantor')
                 obj = new_object('guarantor', path + '.guarantor', sub.get('gnrNm', ''), parent['objectKey'], [sub.get('gnrId', '')])
                 json_fields({k: sub[k] for k in ('gnrNm', 'gnrId') if k in sub}, obj, path)
-            for j, joint in enumerate(sub.get('jntGnrInfs', [])):
+            for j, joint in enumerate(sub.get('jntGnrInfs') or []):
                 if not any(isinstance(v, str) and v.strip() for v in joint.values()):
                     continue
                 joint_path = f'{path}.jntGnrInfs[{j}]'
                 obj = new_object('jointGuarantor', joint_path, joint.get('cstNm', ''), parent['objectKey'], [joint.get('cstId', '')])
                 json_fields(joint, obj, joint_path, {'cstNm': '共同担保人姓名'})
-            for j, collateral in enumerate(sub.get('SubcontractCollateralRels', [])):
+            for j, collateral in enumerate(sub.get('SubcontractCollateralRels') or []):
                 if not any(collateral.get(k, '').strip() for k in ('cltlId', 'cltlTp', 'cltlNm')):
                     continue
                 cl_path = f'{path}.SubcontractCollateralRels[{j}]'
@@ -124,23 +158,77 @@ def _resolve_material_facts(approval, business_data, cancel_check=lambda: False)
                 if not collateral.get('cltlTp', '').strip():
                     put('押品类型', '', obj, cl_path + '.cltlTp', present=False)
 
-        # Exact source identities only; no fuzzy person/product matching.
+        cp_objects = {obj['objectKey'] for obj in objects}
+        cp_collateral = any(obj['kind'] == 'collateral' for obj in objects)
+        cp_guarantee = cp_collateral or any(obj['kind'] in ('guarantor', 'jointGuarantor') for obj in objects)
+        complete_collateral_list = isinstance(subcontracts, list) and all(
+            isinstance(sub.get(LIST_FIELDS['collateral']), list) for sub in subcontracts
+        )
+        if cp_collateral or complete_collateral_list:
+            put('押品存在', '是' if cp_collateral else '否', customer, '$.subcontracts',
+                negated=not cp_collateral)
+
+        def matches_identity(fact, obj):
+            names = [obj['name'], *obj['aliases']]
+            return any(value and value in names for value in (fact['subject'], fact['value']))
+
+        def pdf_parent(fact):
+            ref = fact.get('parentRef', '')
+            if not ref:
+                return ''
+            matches = [obj['objectKey'] for obj in objects if obj['kind'] == 'subcontract'
+                       and ref in [obj['name'], *obj['aliases']]]
+            return matches[0] if len(matches) == 1 else ''
+
+        def members_supplied(kind, parent):
+            if kind in ROLES and kind != 'subcontract' and parent in supplied_by_parent:
+                return kind in supplied_by_parent[parent]
+            return kind in supplied_lists
+
+        rejected_subjects = set()
+        for fact in pdf:
+            if fact['productName'] not in ('', product) or not fact['present'] or fact['negated']:
+                continue
+            kind = IDENTITIES.get(fact['name'])
+            parent = pdf_parent(fact)
+            if kind == 'customer':
+                for alias in (fact['subject'], fact['value']):
+                    if alias and alias not in customer['aliases']:
+                        customer['aliases'].append(alias)
+            elif members_supplied(kind, parent) and not any(
+                obj['kind'] == kind and (not parent or obj['parentKey'] == parent)
+                and matches_identity(fact, obj) for obj in objects
+            ):
+                rejected_subjects.update((parent, value) for value in (fact['subject'], fact['value'])
+                                         if value and value != ROLES.get(kind))
+
+        # Only exact identities, including shared IDs, can fill a CP object.
         for index, fact in enumerate(pdf):
             check()
             if fact['productName'] and fact['productName'] != product:
                 continue
             subject, name = fact['subject'], fact['name']
             kind = IDENTITIES.get(name)
-            candidates = [o for o in objects if subject and (subject == o['name'] or subject in o['aliases'])
+            parent = pdf_parent(fact)
+            if fact.get('parentRef') and not parent and 'subcontract' in supplied_lists:
+                continue
+            in_scope = [obj for obj in objects if not parent or obj['parentKey'] == parent]
+            if fact['negated'] and name == '担保方式' and cp_guarantee:
+                continue
+            if (parent, subject) in rejected_subjects and not any(
+                subject == obj['name'] or subject in obj['aliases'] for obj in in_scope if obj['objectKey'] in cp_objects
+            ):
+                continue
+            candidates = [o for o in in_scope if subject and (subject == o['name'] or subject in o['aliases'])
                           and (kind is None or o['kind'] == kind)]
             if kind and not candidates and name != '客户名称':
-                candidates = [o for o in objects if o['kind'] == kind and fact['value'] and
+                candidates = [o for o in in_scope if o['kind'] == kind and fact['value'] and
                               fact['value'] in [o['name'], *o['aliases']]]
             general = subject in ('', '借款人', '客户', customer['name'], *customer['aliases'])
             if kind and subject == ROLES.get(kind):
-                candidates = [o for o in objects if o['kind'] == kind]
-            if (subject, kind) in scopes:
-                candidates = [scopes[(subject, kind)]]
+                candidates = [o for o in in_scope if o['kind'] == kind]
+            if (parent, subject, kind) in scopes:
+                candidates = [scopes[(parent, subject, kind)]]
             if name == '客户名称' or general and (fact['negated'] or name == '押品存在'):
                 obj = customer
             elif len(candidates) == 1:
@@ -150,23 +238,28 @@ def _resolve_material_facts(approval, business_data, cancel_check=lambda: False)
                 obj['relatedObjectKeys'] = [o['objectKey'] for o in candidates]
             elif not fact['present']:
                 obj = customer if general else new_object('subject', f'pdf:{index}', subject)
+            elif members_supplied(kind, parent):
+                continue
             elif kind:
                 obj = new_object(kind, f'pdf:{index}', subject if subject not in ('借款人', '客户') else '',
-                                 aliases=[subject])
+                                 parent=parent, aliases=[subject])
             elif general:
                 obj = customer
             else:
                 obj = new_object('subject', f'pdf:{index}', subject, aliases=[subject])
+            if fact['negated'] and members_supplied(kind, parent) and obj['objectKey'] in cp_objects:
+                continue
             if obj['kind'] == 'subject' and subject:
-                scopes[(subject, kind)] = obj
-            put(name, fact['value'], obj, fact['source'], 'PDF', fact['present'], fact['negated'], fact['page_number'])
+                scopes[(parent, subject, kind)] = obj
+            put(name, fact['value'], obj, fact['source'], 'PDF', fact['present'], fact['negated'],
+                fact['page_number'], fact.get('objectTypes', ()))
 
         presence = resolved.get((customer['objectKey'], '押品存在'))
         if (presence and presence['present'] and not presence['negated']
-                and not any(o['kind'] == 'collateral' for o in objects)):
-            new_object('collateral', 'pdf:collateral', parent=customer['objectKey'])['source'] = presence['source']
+                and 'collateral' not in supplied_lists and not any(o['kind'] == 'collateral' for o in objects)):
+            new_object('collateral', 'pdf:collateral')['source'] = presence['source']
 
-        # Explicit absence blocks JSON supplementation within precisely this scope.
+        # A factual denial in the PDF can exclude PDF-only objects.
         removed = set()
         for fact in resolved.values():
             if fact['origin'] != 'PDF' or not fact['negated']:
@@ -181,6 +274,7 @@ def _resolve_material_facts(approval, business_data, cancel_check=lambda: False)
                 removed.update(o['objectKey'] for o in objects if o['kind'] == role)
             elif fact['name'] in ('押品存在', '担保人姓名', '共同担保人姓名'):
                 removed.add(obj['objectKey'])
+        removed.difference_update(cp_objects)
         for obj in objects:
             if obj['objectKey'] in removed and any(f['objectKey'] == obj['objectKey'] and f['origin'] == 'PDF' and f['negated'] for f in resolved.values()):
                 # Keep a source scope for explicit denial, without an applicable object.
@@ -191,8 +285,11 @@ def _resolve_material_facts(approval, business_data, cancel_check=lambda: False)
                     obj['parentKey'] = ''
                 if 'relatedObjectKeys' in obj:
                     obj['relatedObjectKeys'] = [k for k in obj['relatedObjectKeys'] if k not in removed]
-                obj.pop('aliases')
+                obj['aliases'] = [alias for alias in obj['aliases'] if alias and alias != obj['name']]
                 all_objects.append(obj)
+        names_by_key = {obj['objectKey']: obj['name'] for obj in objects}
+        for fact in resolved.values():
+            fact['subject'] = names_by_key[fact['objectKey']]
         all_facts.extend(f for f in resolved.values() if f['objectKey'] not in removed or f['origin'] == 'PDF' and f['negated'])
     check()
     return dict(products=products, facts=all_facts, objects=all_objects)
@@ -224,29 +321,6 @@ def resolve_context(approval,business):
     for fact in adapted['facts']:
         fact['page_number']=1  # Whole-document text from the existing Dify extractor.
     return _resolve_material_facts(adapted,business)
-
-
-def _word_context(approval, context):
-    """Index approval-supported objects, preserving shared keys for exact identities."""
-    approved = [obj for obj in resolve_context(approval, {})['objects']
-                if obj['kind'] != 'customer' or obj['name']]
-    known_keys = {}
-    for obj in context['objects']:
-        if obj['present'] and obj['name']:
-            identity = (obj['productName'], obj['kind'], obj['name'])
-            known_keys.setdefault(identity, []).append(obj['objectKey'])
-
-    keys = {}
-    for obj in approved:
-        identity = (obj['productName'], obj['kind'], obj['name'])
-        matches = known_keys.get(identity, []) if obj['present'] else []
-        keys[obj['objectKey']] = matches[0] if len(matches) == 1 else 'approval:' + obj['objectKey']
-    for obj in approved:
-        obj['objectKey'] = keys[obj['objectKey']]
-        obj['parentKey'] = keys.get(obj['parentKey'], '')
-        if 'relatedObjectKeys' in obj:
-            obj['relatedObjectKeys'] = [keys[key] for key in obj['relatedObjectKeys'] if key in keys]
-    return {'objects': approved}
 
 
 import re
@@ -423,7 +497,7 @@ def _refactor_approval(value, text, cp_name, checklist_name):
             fact_value = str(fact_value)
         if not isinstance(fact_value, str) or not isinstance(source, str):
             continue
-        if present and (not fact_value.strip() or not source.strip()):
+        if present and (not fact_value.strip() or not source.strip() or source not in text):
             continue
         if not present and (fact_value or source or negated):
             continue
@@ -435,6 +509,9 @@ def _refactor_approval(value, text, cp_name, checklist_name):
         facts.append(dict(name=name, value=fact_value, productName=cp_name if product_scope else '',
                           subject=subject, present=present, negated=negated, source=source,
                           page_number=1, objectTypes=object_types))
+        parent_ref = row.get('parentRef')
+        if isinstance(parent_ref, str) and parent_ref.strip() and parent_ref.strip() in source:
+            facts[-1]['parentRef'] = parent_ref.strip()
 
     target = dict(productName=cp_name, extractedProductName=extracted,
                   creditRecords=credit_records, source=product_source)
@@ -456,13 +533,17 @@ def dify_main(state, value, body, status, phrases):
         _require(status == 200, 'Word 文件读取失败')
         data['approval'] = _refactor_approval(value, data.pop('markdown'), business['aspdNm'],
                                               data['selected']['productName'])
-        approval_types = set()
-        for fact in data['approval']['facts']:
-            approval_types.update(fact.pop('objectTypes'))
         data['bundle'] = _refactor_bundle(_load(body), data['selected'], business['aspdNm'],
                                           business['prcsStage'], _load(phrases))
         data['context'] = resolve_context(data['approval'], business)
-        data['wordContext'] = _word_context(data['approval'], data['context'])
+        data['wordContext'] = {'objects': [obj for obj in data['context']['objects']
+                                           if obj['kind'] != 'customer' or obj['name'] or business.get('cstId')]}
+        effective_facts = [fact for fact in data['context']['facts'] if fact['present'] and not fact['negated']]
+        cp_typed_objects = {fact['objectKey'] for fact in effective_facts
+                            if fact['origin'] == 'JSON' and fact['objectTypes']}
+        approval_types = {kind for fact in effective_facts
+                          if fact['origin'] == 'JSON' or fact['objectKey'] not in cp_typed_objects
+                          for kind in fact['objectTypes']}
 
         bundle = data['bundle']
         keys = []

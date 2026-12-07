@@ -42,7 +42,7 @@ def format_callback_materials(body, result, target_product=''):
     for item in body['checkListItems']:
         product = next(materials, {}).get('productName') or target_product
         formatted = dict(item)
-        if product:
+        if product and 'materialOwner' not in item:
             formatted['materialName'] = item['materialName'].removeprefix(f'[{product}]')
         formatted['publishDate'] = item['publishDate'][:10]
         for field in ('sourceSystem', 'publishDepartment'):

@@ -1,6 +1,9 @@
-# HiAgent「合并并输出 A 和 B」完整替换。格式 A 不含 productName，B 保持原格式。
+# HiAgent「合并并输出 A 和 B」完整替换代码。
 
 import asyncio
+import base64
+import unicodedata
+import zlib
 
 
 def matches_business_stage(title, business_data):
@@ -45,6 +48,192 @@ def iter_materials(items):
         yield from walk(product['categories'])
 
 
+def category_rank(names):
+    for index, labels in enumerate((
+            ('基本资料',),
+            ('合同签约资料', '签约资料'),
+            ('产品专项', '补充材料'),
+    )):
+        if any(label in name for label in labels for name in names):
+            return index, ()
+    return 3, pinyin_key(names[0]) if names else ()
+
+
+# Standard Han-Latin readings for the supplied rule documents and common characters.
+# Generated with Unicode ICU. Banking terms below handle contextual readings.
+PINYIN_DATA = (
+    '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'
+    '33cfMj0Y2HBfQrjCzprs6f8DzO7R1Q=='
+)
+PINYIN = {
+    char: syllable
+    for syllable, characters in (line.split() for line in zlib.decompress(base64.b64decode(PINYIN_DATA)).decode().splitlines())
+    for char in characters
+}
+BANK_PINYIN = {
+    '银行': 'yin hang', '行内': 'hang nei', '行外': 'hang wai', '总行': 'zong hang',
+    '分行': 'fen hang', '支行': 'zhi hang', '经办行': 'jing ban hang',
+    '还款': 'huan kuan', '还贷': 'huan dai', '偿还': 'chang huan', '归还': 'gui huan',
+    '重组': 'chong zu', '重复': 'chong fu', '长春': 'chang chun',
+    '重庆': 'chong qing', '朝阳': 'chao yang', '单据': 'dan ju',
+}
+
+
+def pinyin_key(name):
+    normalized = unicodedata.normalize('NFKC', name).casefold()
+    terms = []
+    while normalized:
+        matched = next((term for term in BANK_PINYIN if normalized.startswith(term)), '')
+        if matched:
+            terms.extend(BANK_PINYIN[matched].split())
+            normalized = normalized[len(matched):]
+        else:
+            char, normalized = normalized[0], normalized[1:]
+            if char.isalnum():
+                terms.append(PINYIN.get(char, char))
+    return tuple(terms)
+
+
+def material_order(item):
+    return item['_displayOrder']
+
+
+def display_materials(items):
+    return sorted(iter_materials(items), key=material_order)
+
+
 def group_materials(products, located_items, catalog, cancel_check=lambda: False):
     """Group (material, source path) pairs and prune empty source directories."""
     result = []
@@ -85,8 +274,11 @@ def group_materials(products, located_items, catalog, cancel_check=lambda: False
             for node in categories:
                 node['children'] = prune(node['children'])
                 if node['children'] or node['materials']:
+                    node['materials'].sort(key=material_order)
                     kept.append(node)
-            return kept
+            return sorted(kept, key=lambda node: min(material_order(item) for item in iter_materials(
+                [{'categories': [node]}]
+            )))
 
         result.append(dict(productName=name, categories=prune(roots)))
     return result
@@ -121,7 +313,7 @@ def display_metadata(instance, regulation=''):
             for field, default in defaults.items()}
 
 
-def material_name(product, instance, *, legacy=False):
+def material_name(product, instance, *, keep_requirement=False, legacy=False):
     name = instance['materialName']
     prefix = f'[{product}]'
     if name.startswith(prefix):
@@ -144,9 +336,9 @@ def material_name(product, instance, *, legacy=False):
         elif name.startswith(subject):
             name = name[len(subject):]
         name += f'（{subject}）'
-    if requirement.strip() and requirement not in name:
+    if keep_requirement and requirement.strip() and requirement not in name:
         name += f'（{requirement}）'
-    return prefix + name
+    return name
 
 
 def _check(cancel_check):
@@ -534,7 +726,7 @@ from datetime import datetime, timedelta, timezone
 CALLBACK_ZONE = timezone(timedelta(hours=8))
 
 
-CALLBACK_ITEM_FIELDS = ('materialName', 'sourceSystem', 'policyBasis', 'publishDate', 'publishDepartment')
+CALLBACK_ITEM_FIELDS = ('materialName', 'materialOwner', 'sourceSystem', 'policyBasis', 'publishDate', 'publishDepartment')
 
 
 def callback_time(value):
@@ -668,25 +860,102 @@ def _public_without_product_name(value):
     return value
 
 
-def _finish_partial(business, approval, bundle, context, word, validated, *, stage_business=None):
+def _grc_materials(state, value, business, selected, context):
+    if not state or not value:
+        return []
+    try:
+        grc = _load(state)
+        if any(grc['businessData'][key] != business[key] for key in (*IDENTITY, 'aspdNm', 'prcsStage')):
+            return []
+        rules = grc['bundle']['rules']
+        name = selected['productName']
+        if any(rule['productName'] != business['aspdNm']
+               or json.loads(rule['ruleKey']) != ['grc', name, rule['sourcePosition']] for rule in rules):
+            return []
+        accepted = _accepted_word(value, rules, context)
+        return [(rule, accepted[rule['ruleKey']]) for rule in rules
+                if rule['ruleKey'] in accepted and accepted[rule['ruleKey']]['action'] == 'KEEP']
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return []
+
+
+def _material_identity(rule, instance):
+    name = unicodedata.normalize('NFKC', instance['materialName'])
+    return rule['productName'], ''.join(name.split()), instance['objectKey']
+
+
+OWNER_ROLES = {'customer': '借款人', 'guarantor': '担保人', 'jointGuarantor': '共同担保人'}
+
+
+def material_owner(instance, objects, facts):
+    obj = objects.get(instance['objectKey'], {})
+    kind = obj.get('kind')
+    name = obj.get('name', '')
+    owners = []
+    if kind in OWNER_ROLES:
+        owners = [obj]
+    elif kind == 'subject' and name:
+        keys = {fact['objectKey'] for fact in facts if fact['name'] in ('法定代表人姓名', '配偶姓名')
+                and fact['value'] == name and fact['present'] and not fact['negated']}
+        owners = [objects[key] for key in keys if key in objects]
+    elif kind == 'collateral':
+        # A link to a subcontract alone does not identify a collateral owner.
+        parent = objects.get(obj.get('parentKey'))
+        owner_names = {fact['value'] for fact in facts if fact['objectKey'] == obj['objectKey']
+                       and fact['name'] in ('押品所有权人', '押品权属人', '抵押人姓名', '出质人姓名')
+                       and isinstance(fact['value'], str) and fact['present'] and not fact['negated']}
+        owners = [owner for owner in objects.values()
+                  if owner.get('productName') == obj.get('productName') and owner.get('name') in owner_names]
+        if parent and parent not in owners:
+            owners.append(parent)
+    owners = [owner for owner in owners if owner['kind'] in OWNER_ROLES and owner['present'] and owner['name'].strip()]
+    if len(owners) != 1:
+        return ''
+    owner = owners[0]
+    role = OWNER_ROLES[owner['kind']]
+    return f"{owner['name']}（{role}）"
+
+
+def _finish_partial(business, approval, bundle, context, word, validated, *, stage_business=None, grc=()):
     rules,decisions=merge_phrase_materials(bundle['rules'],word,validated,bundle['phraseLibrary'],
         category_catalog=bundle['categories'],business_data=business if stage_business is None else stage_business)
     by_key={d['ruleKey']:d for d in decisions}
+    combined = [(rule, by_key[rule['ruleKey']], False) for rule in rules]
+    combined.extend((rule, decision, True) for rule, decision in grc)
+    grc_identities = {_material_identity(rule, instance) for rule, decision in grc
+                      for instance in decision['instances']}
+    asset_identities = set()
     docs={d['name']:d for d in bundle['documents']}
+    objects = {obj['objectKey']: obj for obj in context['objects']}
     located=[]
     for product in approval['products']:
         name=product['productName']
-        for rule in rules:
-            if rule['productName']!=name:
+        for rule, decision, from_grc in combined:
+            if rule['productName'] != name or decision['action'] != 'KEEP':
                 continue
-            decision=by_key[rule['ruleKey']]
-            if decision['action']!='KEEP':
-                continue
+            is_asset = not {'动产', '不动产'}.isdisjoint(rule.get('applicableObjectTypes', ()))
             for instance in decision['instances']:
-                metadata=_metadata_from_original_rule(rule, instance)
-                item=dict(itemType='MATERIAL',productName=name,materialName=material_name(name,instance),
-                    applicability='APPLICABLE',requirement=instance['requirement'],**metadata)
-                located.append((item,rule_category_path(rule)))
+                identity = _material_identity(rule, instance)
+                if not from_grc and identity in grc_identities:
+                    if is_asset:
+                        asset_identities.add(identity)
+                    continue
+                keep_requirement = is_asset or identity in asset_identities
+                requirement = instance['requirement']
+                metadata = _metadata_from_original_rule(rule, instance)
+                if requirement.strip():
+                    metadata['policyBasis'] = requirement
+                owner = material_owner(instance, objects, context.get('facts', []))
+                subject_is_owner = owner and objects[instance['objectKey']]['kind'] in OWNER_ROLES
+                display_instance = dict(instance, subject='') if subject_is_owner else instance
+                path = rule_category_path(rule)
+                directories = [entry['categoryName'] for entry in path]
+                title = material_name(name, display_instance, keep_requirement=keep_requirement)
+                item = dict(itemType='MATERIAL', productName=name, materialOwner=owner,
+                    materialName=' / '.join([*directories, title]),
+                    _displayOrder=(category_rank(directories), pinyin_key(instance['materialName']), title, owner),
+                    applicability='APPLICABLE', requirement=requirement, **metadata)
+                located.append((item,path))
     products=[dict(extractedProductName=p['extractedProductName'],productName=p['productName'],
         checklistFileName=docs[p['productName']]['filename']) for p in approval['products']]
     items=group_materials(products,located,bundle['categories'])
@@ -724,7 +993,9 @@ def handler(params):
         word_context = data.get('wordContext', context)
         accepted = _accepted_word(params.get('words'), rules, word_context)
         phrases = _accepted_phrases(params.get('value'), approval, bundle, context)
+        grc = _grc_materials(params.get('grcState'), params.get('grc'), business, data.get('selected'), word_context)
         out['answer'] = _refactor_json(dict(
+            grcAccepted=len(grc),
             wordAccepted=len(accepted), wordSkipped=len(rules) - len(accepted),
             phraseAccepted=len(phrases), phraseSkipped=len(bundle['phraseLibrary']['rules']) - len(phrases),
         ))
@@ -735,13 +1006,14 @@ def handler(params):
             else _excluded_decision(rule, '没有通过校验的 Word 决定，跳过。')
             for rule in rules
         ]
-        result = _finish_partial(business, approval, bundle, context, decisions, phrases, stage_business={})
+        result = _finish_partial(business, approval, bundle, context, decisions, phrases, stage_business={}, grc=grc)
         out['result'] = result
-        out['callbackResult'] = build_callback(business['taskId'], 'DONE', result['data']['generatedAt'],
-                                               iter_materials(result['data']['items']))
-        for material, callback_item in zip(iter_materials(result['data']['items']),
+        materials = display_materials(result['data']['items'])
+        out['callbackResult'] = build_callback(business['taskId'], 'DONE', result['data']['generatedAt'], materials)
+        for material, callback_item in zip(materials,
                                            out['callbackResult']['checkListItems']):
             material['publishDate'] = callback_item['publishDate'].replace('T', ' ', 1)
+            del material['_displayOrder']
     except Exception as error:
         message = '未生成适用材料' if str(error) == '没有可输出材料' else 'Word 或话术结果合并失败'
         out['ok'] = 'no'

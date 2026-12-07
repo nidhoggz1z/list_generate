@@ -1,6 +1,6 @@
 """HiAgent「准备当前批次」完整替换代码。
 输入 state、value，兼容可选 input。输出 request 绑定 Word 模型用户提示词。
-request 仅包含结构化批复和本批清单。批复对象由上游在不使用 CP 业务事实的条件下建立。
+request 包含按 CP 优先合并的业务事实、批复审批要求和本批清单。
 原始 state 原样透传，供后续校验和元数据补齐使用。
 """
 
@@ -35,7 +35,7 @@ def _model_rule(rule):
         return deepcopy(cells[position]) if position < len(cells) else ""
 
     # 显式选择适用性判断所需字段，制度内容保存在原 state 中。
-    return {
+    result = {
         "ruleKey": rule["ruleKey"],
         "kind": rule["kind"],
         "categoryPath": [group["title"] for group in rule.get("groups", [])],
@@ -43,6 +43,9 @@ def _model_rule(rule):
         "provisionRequirement": field("provisionRequirement", 2),
         "applicabilityAndRequirements": field("applicabilityAndRequirements", 3),
     }
+    if "applicableRoles" in rule:
+        result["applicableRoles"] = deepcopy(rule["applicableRoles"])
+    return result
 
 
 def _model_product(product):
@@ -58,13 +61,17 @@ def _model_product(product):
 
 def _model_fact(fact):
     row = {"name": fact["name"], "value": fact["value"]}
+    if fact.get("origin"):
+        row["origin"] = "CP" if fact["origin"] == "JSON" else "PDF"
+    if fact.get("objectKey"):
+        row["objectKey"] = fact["objectKey"]
     if fact.get("subject"):
         row["subject"] = fact["subject"]
     if fact.get("present") is False:
         row["present"] = False
     if fact.get("negated") is True:
         row["negated"] = True
-    if fact.get("source") and fact["source"] != row["value"]:
+    if fact.get("origin") != "JSON" and fact.get("source") and fact["source"] != row["value"]:
         row["source"] = fact["source"]
     return row
 
@@ -88,7 +95,8 @@ def handler(params):
     context = _object(state.get("wordContext"), "state.wordContext")
 
     products = approval.get("products")
-    facts = approval.get("facts")
+    # 老状态可能没有合并事实，继续兼容已配置的批次。
+    facts = state.get("context", {}).get("facts", approval.get("facts"))
     if not isinstance(products, list) or not isinstance(facts, list):
         raise ValueError("state.approval.products 和 facts 必须是数组")
     if not isinstance(context.get("objects"), list):
@@ -141,7 +149,9 @@ def handler(params):
     request = {
         "approval": {
             "products": [_model_product(product) for product in products],
-            "facts": [_model_fact(fact) for fact in facts],
+            "facts": [_model_fact(fact) for fact in facts if type(fact["value"]) in (str, int, float, bool)
+                      and fact["name"] not in ("bsnEvtId", "userNo", "taskId", "replyId", "replyImageUrl",
+                                               "cstId", "gnrId", "cltlId", "idCardNo")],
             "objects": [_model_object(obj) for obj in context["objects"]],
         },
         "checklist": {

@@ -44,6 +44,8 @@ def build_callback(task_id, status, completed_at, materials=(), error_msg=''):
     if status == 'DONE':
         for material in materials:
             item = {key: material[key] for key in CALLBACK_ITEM_FIELDS}
+            if material.get('materialOwner') is not None:
+                item['materialOwner'] = material['materialOwner']
             item['publishDate'] = _callback_publish_date(item['publishDate'], completed)
             items.append(item)
     return dict(taskId=task_id, taskStatus=status, generatedAt=_callback_iso(completed),

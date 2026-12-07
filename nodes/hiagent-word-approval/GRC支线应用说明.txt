@@ -1,0 +1,28 @@
+HiAgent GRC 支线应用说明
+
+一、高码规则目录
+
+高码和 HiAgent 使用现有 Word 产品匹配结果。GRC 文件采用「标准产品名GRC材料清单.docx」命名。比如「固定资产贷款材料清单.docx」对应「固定资产贷款GRC材料清单.docx」。
+
+本地运行时可在 gateway.env 设置 GRC_RULES_DIR=D:/10月重点项目/dify/GRC材料清单。未设置时，高码从现有规则目录的 grc 子目录读取。
+
+独立 Docker 部署时，将 GRC 文件放到正式目录的 rules/grc。按现有部署方式读取的容器路径为 /app/rules/grc。若现场使用其他只读挂载位置，将 GRC_RULES_DIR 设为容器内路径。目录或对应文件不存在时，高码返回 found=false。
+
+二、工作流绑定
+
+保留现有「限定 CP 产品并过滤一级目录」和批复提取。在该节点成功后，给现有 Word 和话术分支增加一条并行路径。
+
+1. 「读取 GRC 清单」为 HTTP 节点。POST 到与 Word 接口同一高码地址的 /v1/grc-checklist-files/content。请求体沿用 Word 清单内容节点的 { "fileName": "<已匹配的 Word 文件名>" }。状态和响应体都传递给下一节点。连接失败、超时或非成功状态要走继续或兜底路径，让 GRC 分支返回空结果。
+
+2. 「准备 GRC 候选及批次」使用《准备GRC候选及批次.txt》。state 绑定现有「限定 CP」的 state，body 和 status 绑定 GRC HTTP 节点输出。run、status、state 均为字符串，batches 为字符串数组。run=yes 时才进入 GRC Batch。run=no 时将 GRC 判定结果留空或通过分支汇聚提供空数组。status 为 not_found、no_candidates、unavailable 或 invalid 时可区分跳过原因。
+
+3. 「GRC Batch」的迭代输入绑定准备节点的 batches。内部三个节点配置如下。
+   a. 「准备当前 GRC 批次」使用更新后的《准备当前批次-仅批复与本批清单.txt》。state 绑定 GRC 准备节点的 state，value 绑定当前项。input 可跟 Word 一样绑定批复提取 JSON。
+   b. 「GRC 材料适用判断」使用《GRC材料适用判断-系统提示词.txt》。用户消息只插入上一步的 request。
+   c. 「校验当前 GRC 批次」使用《校验当前批次-Word仅批复.txt》。state 绑定 GRC 准备节点的 state，body 绑定迭代当前项，value 绑定 GRC 模型的完整 JSON。Batch 输出收集校验节点的 answer。单批上限 20 条，同名文件目前一批即可覆盖。
+
+4. 「合并并输出 A 和 B」使用更新后的《合并并输出A和B-Word仅批复.txt》。原 state、words、value 绑定沿用。新增 grcState 绑定 GRC 准备节点的 state，grc 绑定 GRC Batch 汇总输出。跳过 Batch 时 grc 使用空数组或空字符串。如果现场合并节点另有目录拼接，合入这次 GRC 逻辑时保留该定制。End 继续绑定原 result 和 callbackResult。
+
+三、验收
+
+用一个同名产品和一个无同名 GRC 的产品各运行一笔。前者的准备节点应显示 ready，后者应显示 not_found，且后者仍返回正常 Word 和话术结果。确认同一主体的同名材料优先采用 GRC，其他主体的材料独立保留。适用的内部留存材料也应进入结果和 CP 回调。

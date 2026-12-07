@@ -1,0 +1,52 @@
+"""Prepare an optional GRC branch from the successful Word selection."""
+import json
+
+
+def load_json(value):
+    return json.loads(value) if isinstance(value, str) else value
+
+
+def matches_stage(rule, stage):
+    def phases(text):
+        text = text.replace('放贷', '放款')
+        return {word for word in ('签约', '放款', '交易', '审批', '发卡', '受理') if word in text}
+
+    root = rule['groups'][0]['title'] if rule['groups'] else ''
+    requested, category = phases(stage), phases(root)
+    return not requested or not category or bool(requested & category)
+
+
+def handler(params):
+    out = dict(run='no', status='not_found', state='', batches=[])
+    http_status = str(params.get('status', '')).strip()
+    if http_status != '200':
+        return dict(out, status='unavailable')
+    try:
+        word = load_json(params['state'])
+        document = load_json(params['body'])
+        if document.get('found') is False:
+            return out
+        name = word['selected']['productName']
+        if document['fileName'] != f'{name}GRC材料清单.docx':
+            return dict(out, status='invalid')
+        business = word['businessData']
+        rules = []
+        for raw in document['rules']:
+            key = load_json(raw['ruleKey'])
+            if (raw['productName'] != name or not isinstance(key, list)
+                    or key != ['grc', name, raw['sourcePosition']]):
+                return dict(out, status='invalid')
+            if matches_stage(raw, business['prcsStage']):
+                groups = [dict(group, sourceRuleId=f"grc:{group['sourceRuleId']}") for group in raw['groups']]
+                rules.append(dict(raw, productName=business['aspdNm'], groups=groups))
+        if not rules:
+            return dict(out, status='no_candidates')
+        keys = [rule['ruleKey'] for rule in rules]
+        if len(keys) != len(set(keys)):
+            return dict(out, status='invalid')
+        state = dict(businessData=business, approval=word['approval'], context=word['context'],
+                     wordContext=word['wordContext'], bundle={'rules': rules})
+        batches = [json.dumps(keys[i:i + 20], ensure_ascii=False) for i in range(0, len(keys), 20)]
+        return dict(run='yes', status='ready', state=json.dumps(state, ensure_ascii=False), batches=batches)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return dict(out, status='invalid')
