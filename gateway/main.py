@@ -16,7 +16,7 @@ from .config import IMAGE_ROUTE, Settings
 from .service_log import RequestLogMiddleware,daily_logging,event
 from .store import StorageOwnership,TaskStore
 from .task_models import BusinessObject, CreateTaskRequest, CreateResponse, FileContentRequest, TaskRequestReceived
-from .worker import TaskWorker
+from .worker import TaskWorker, is_empty_workflow_result
 
 
 TASKS_PATH = '/api/v1/tasks'
@@ -45,8 +45,11 @@ def create_app(settings=None, *, run_workflow=None, callback_transport=None, wor
         config = settings or Settings.from_env()
         with daily_logging(Path(config.storage_root)/'log'), StorageOwnership(config.storage_root):
             store = TaskStore(config.storage_root)
-            async with DifyClient(config, on_started=store.save_run_id, transport=workflow_transport) as client, TaskCallback(
-                    store,callback_url=config.callback_url,transport=callback_transport) as callback:
+            async with (
+                DifyClient(config, on_started=store.save_run_id, transport=workflow_transport,
+                           retry_result=is_empty_workflow_result) as client,
+                TaskCallback(store, callback_url=config.callback_url, transport=callback_transport) as callback,
+            ):
                 worker = TaskWorker(store, run_workflow or client.run, callback.notify,
                                     task_budget=config.read_timeout,
                                     callback_reserve=CALLBACK_ATTEMPT_SECONDS * len(callback.urls))

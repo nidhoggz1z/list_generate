@@ -16,6 +16,9 @@ from .service_log import BEIJING, event
 from .task_models import CallbackResult, TaskResult
 
 
+NO_MATERIALS_REASON = '未生成适用材料'
+
+
 def adapt_result(record, output):
     if not isinstance(output,dict) or any(output.get(k)!=record[k] for k in ('bsnEvtId','userNo','taskId')):
         raise WorkflowError('工作流结果任务标识不一致')
@@ -62,11 +65,22 @@ def validate_outputs(record, outputs):
                 and all('materialOwner' in item for item in expected['checkListItems'])
                 and any(same_callback_rows(callback, candidate) for candidate in (expected, expected_with_spaces))):
             raise ValueError()
-        if stored is None and callback['errorMsg'] == '未生成适用材料':
+        if stored is None and callback['errorMsg'] == NO_MATERIALS_REASON:
             callback = dict(callback, errorMsg=NO_MATERIALS_MESSAGE)
         return stored, callback
     except (ValueError, TypeError, KeyError, AttributeError):
         raise WorkflowError('工作流双格式结果无效或不一致') from None
+
+
+def is_empty_workflow_result(record, outputs):
+    result = outputs['result']
+    if result.get('status') != 'FAILED' or result.get('reason') != NO_MATERIALS_REASON:
+        return False
+    try:
+        validate_outputs(record, outputs)
+    except WorkflowError:
+        return False
+    return True
 
 
 def same_callback_rows(callback, expected):

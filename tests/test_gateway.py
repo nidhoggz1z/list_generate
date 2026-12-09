@@ -226,12 +226,12 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(seen[1].content)['paramsJson'], '[]')
         self.assertEqual(json.loads(seen[1].content)['taskStCd'], 2)
 
-    async def test_image_failover_passes_one_download_to_existing_workflow(self):
+    async def test_empty_output_retry_reuses_the_prepared_image(self):
         from gateway.config import Settings
         from gateway.main import create_app
 
         pdf = b'%PDF-1.7\nexample'
-        seen = []
+        seen, workflow_requests = [], []
 
         async def upstream(request):
             seen.append((request.method, request.url.host))
@@ -241,6 +241,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 if request.url.host == 'images-a.test':
                     raise httpx.ReadTimeout('image primary timed out')
                 return httpx.Response(200, content=pdf)
+            workflow_requests.append(request.content)
             payload = json.loads(json.loads(request.content)['InputData'])
             self.assertEqual(set(payload), {'businessData'})
             data = json.loads(payload['businessData'])
@@ -249,7 +250,9 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 image = await workflow_http.get(data['replyImageUrl'])
                 self.assertEqual((image.status_code, image.content), (200, pdf))
             image_urls.append(data['replyImageUrl'])
-            return httpx.Response(200, json={'runId': 'RUN1', 'output': json.dumps(workflow_outputs(data))})
+            if len(image_urls) == 1:
+                return httpx.Response(200, json={'runId': 'RUN1', 'output': 'null'})
+            return httpx.Response(200, json={'runId': 'RUN2', 'output': json.dumps(workflow_outputs(data))})
 
         callbacks, image_urls = [], []
 
@@ -268,13 +271,84 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             await self.spin(lambda: len(callbacks) == 1)
             self.assertEqual(callbacks[0]['taskStCd'], 1)
             self.assertEqual((await workflow_http.get(image_urls[0])).status_code, 404)
-        self.assertEqual(seen, [('GET', 'images-a.test'), ('GET', 'images-b.test'), ('POST', 'hiagent.test')])
+        self.assertEqual(seen, [('GET', 'images-a.test'), ('GET', 'images-b.test'),
+                                ('POST', 'hiagent.test'), ('POST', 'hiagent.test')])
+        self.assertEqual(workflow_requests[0], workflow_requests[1])
+
+    async def test_empty_workflow_retries_send_only_the_final_outcome(self):
+        from gateway.config import Settings
+        from gateway.main import create_app
+        from gateway.result_format import build_callback
+
+        message = '请核查产品是否在产品库中，若在请重新生成，大模型存在波动。'
+        cases = (
+            (('no_materials', 'empty', 'no_materials'), 2, message),
+            (('empty', 'no_materials', 'empty'), 2, message),
+            (('no_materials', 'success'), 1, ''),
+            (('empty', 'platform_failed'), 2, 'HiAgent 工作流未成功完成（failed）'),
+            (('empty', 'invalid_no_materials'), 2, '工作流双格式结果无效或不一致'),
+            (('empty', 'other_business_error'), 2, 'Word 或话术结果合并失败'),
+        )
+        for index, (sequence, task_status, error_message) in enumerate(cases):
+            with self.subTest(sequence=sequence):
+                task = business(task=f'RETRY-{index}')
+                submitted, callbacks = [], []
+
+                def upstream(request):
+                    submitted.append(request.content)
+                    attempt = len(submitted)
+                    case = sequence[attempt - 1]
+                    payload = {'runId': f'RUN-{attempt}', 'status': 'success', 'output': 'null'}
+                    if case == 'platform_failed':
+                        payload['status'] = 'failed'
+                    elif case == 'success':
+                        payload['output'] = json.dumps(workflow_outputs(task))
+                    elif case in ('no_materials', 'invalid_no_materials', 'other_business_error'):
+                        reason = 'Word 或话术结果合并失败' if case == 'other_business_error' else '未生成适用材料'
+                        result = {key: task[key] for key in ('bsnEvtId', 'userNo', 'taskId')}
+                        result.update(status='FAILED', reason=reason)
+                        flat = build_callback(task['taskId'], 'FAILED', f'2026-12-08T10:00:0{attempt}',
+                                              error_msg=reason)
+                        if case == 'invalid_no_materials':
+                            flat['errorMsg'] = '不一致'
+                        payload['output'] = json.dumps(dict(result=result, callbackResult=flat))
+                    return httpx.Response(200, json=payload)
+
+                def receive_callback(request):
+                    callbacks.append(json.loads(request.content))
+                    return httpx.Response(200)
+
+                config = Settings(storage_root=Path(self.directory.name), api_url='http://hiagent.test/sync',
+                                  api_key='key')
+                app = create_app(config, workflow_transport=httpx.MockTransport(upstream),
+                                 callback_transport=httpx.MockTransport(receive_callback))
+                async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app)) as http:
+                    with self.assertLogs('material_service', level='INFO') as log:
+                        self.assertEqual((await http.post('http://gateway.test/api/v1/tasks', json=task)).status_code, 200)
+                        await self.spin(lambda: len(callbacks) == 1)
+                self.assertEqual(len(submitted), len(sequence))
+                self.assertEqual(len(set(submitted)), 1)
+                callback, = callbacks
+                self.assertEqual((callback['taskId'], callback['taskStCd'], callback['errorMsg']),
+                                 (task['taskId'], task_status, error_message))
+                if task_status == 2:
+                    self.assertEqual(callback['paramsJson'], '[]')
+                if len(sequence) == 3 and sequence[-1] == 'no_materials':
+                    self.assertEqual(callback['generatedAt'], '2026-12-08T10:00:03')
+                for attempt in range(1, len(sequence) + 1):
+                    self.assertTrue(any(f'attempt={attempt} ' in line and f'workflow_run_id="RUN-{attempt}"' in line
+                                        for line in log.output))
 
     async def test_workflow_has_one_budget_and_leaves_time_for_failure_callback(self):
         from gateway.config import Settings
         from gateway.main import create_app
 
+        attempts = []
+
         async def upstream(request):
+            attempts.append(request.content)
+            if len(attempts) == 1:
+                return httpx.Response(200, json={'runId': 'RUN1', 'output': None})
             await asyncio.Event().wait()
 
         callbacks = []
@@ -293,6 +367,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 await self.spin(lambda: len(callbacks) == 1)
         self.assertEqual(callbacks[0]['errorMsg'], 'HiAgent 请求超时')
         self.assertEqual(callbacks[0]['taskStCd'], 2)
+        self.assertEqual(len(attempts), 2)
         self.assertTrue(any('queue_ms=' in line and 'taskId="T1"' in line for line in log.output))
         self.assertTrue(any('任务处理阶段失败' in line and 'TimeoutError' in line for line in log.output))
 

@@ -32,7 +32,9 @@ CALLBACK_URL=<CP回调接口的完整URL>
 
 高码直接向 DIFY_API_URL 发起 POST。填入 Postman 直连成功的完整 URL，包含端口、网关前缀和 /sync_run_app_workflow 路径。DIFY_API_KEY 用作 Apikey 请求头。
 
-请求体的 UserID 固定为 CP。高码把 CP 业务对象序列化成 businessData 字符串，再把包含 businessData 的开始节点入参对象序列化成 InputData 字符串。同步响应的 status 字段如有返回须为 success。高码解析 output 字符串并提取 result 和 callbackResult，响应包含 runId 时记录该编号。output 为 null 或缺少业务结果时，任务标记为失败，可按 runId 核对 HiAgent 的执行记录。CP 提交任务后立即收到受理响应，后台执行器等待同步接口返回。
+请求体的 UserID 固定为 CP。高码把 CP 业务对象序列化成 businessData 字符串，再把包含 businessData 的开始节点入参对象序列化成 InputData 字符串。同步响应的 status 字段如有返回须为 success。高码解析 output 字符串并提取 result 和 callbackResult，按尝试次数记录收到的 runId。CP 提交任务后立即收到受理响应，后台执行器等待同步接口返回。
+
+同步接口的 output 为空，或通过校验的业务失败原因为「未生成适用材料」时，高码在同一任务下复用相同输入再调用 HiAgent。含首次总共最多三次，共用任务的 1800 秒预算并预留回调时间。任一次成功即回调材料，其他错误或预算超时按各自的原因结束。三次都为空时，最终回调显示「请核查产品是否在产品库中，若在请重新生成，大模型存在波动。」。
 
 修改 gateway.env 后重启高码。CP 传入完整 HTTP(S) PDF 地址时，工作流直接下载。CP 传入相对路径且影像下载只配置一个地址时，高码仍将基地址和 AU 传给工作流拼接。留空时由工作流默认值或绑定变量提供。
 

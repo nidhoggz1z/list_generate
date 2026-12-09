@@ -10,6 +10,7 @@ from .service_log import event
 
 
 NO_MATERIALS_MESSAGE = '请核查产品是否在产品库中，若在请重新生成，大模型存在波动。'
+MAX_WORKFLOW_ATTEMPTS = 3
 
 
 class WorkflowError(Exception):
@@ -27,10 +28,11 @@ def network_causes(error):
 
 
 class DifyClient:
-    def __init__(self, settings, *, transport=None, on_started=None):
+    def __init__(self, settings, *, transport=None, on_started=None, retry_result=None):
         self.settings = settings
         self.images = TaskImages(settings)
         self.on_started = on_started
+        self.retry_result = retry_result
         self.http = httpx.AsyncClient(timeout=httpx.Timeout(settings.read_timeout,connect=10),
                                      trust_env=False,transport=transport)
 
@@ -43,11 +45,20 @@ class DifyClient:
     async def run(self, record):
         try:
             async with self.images.prepare(self.http, record) as source:
-                return await self._run(record, source)
+                for attempt in range(1, MAX_WORKFLOW_ATTEMPTS + 1):
+                    outputs = await self._run(record, source, attempt)
+                    if outputs is not None and (
+                        attempt == MAX_WORKFLOW_ATTEMPTS or self.retry_result is None
+                        or not self.retry_result(record, outputs)
+                    ):
+                        return outputs
+                    if attempt < MAX_WORKFLOW_ATTEMPTS:
+                        event('HiAgent 工作流结果为空，准备重试', record, attempt=attempt)
+                raise WorkflowError(NO_MATERIALS_MESSAGE)
         except ImageDownloadError as error:
             raise WorkflowError(str(error)) from None
 
-    async def _run(self, record, source):
+    async def _run(self, record, source, attempt):
         started = perf_counter()
         phase = 'prepare'
         status_code = None
@@ -66,7 +77,8 @@ class DifyClient:
                 'UserID': 'CP',
             }
             phase = 'response_headers'
-            event('HiAgent 工作流开始请求', record, read_timeout_s=self.settings.read_timeout, connect_timeout_s=10)
+            event('HiAgent 工作流开始请求', record, attempt=attempt,
+                  read_timeout_s=self.settings.read_timeout, connect_timeout_s=10)
             async with self.http.stream('POST', self.settings.api_url,
                                         headers={'Apikey': self.settings.api_key}, json=body) as response:
                 status_code = response.status_code
@@ -86,18 +98,21 @@ class DifyClient:
             if isinstance(run_id, str) and run_id.strip() and self.on_started:
                 self.on_started(record['generationId'], run_id)
             status = run.get('status')
+            event('HiAgent 工作流状态已收到', record, attempt=attempt,
+                  workflow_run_id=run_id if isinstance(run_id, str) else None,
+                  workflow_status=status if isinstance(status, str) else None)
             if status is not None and status != 'success':
                 if status in ('to_start', 'processing', 'failed', 'stopped', 'interrupted', 'timeout'):
                     raise WorkflowError(f'HiAgent 工作流未成功完成（{status}）')
                 raise WorkflowError('HiAgent 响应中的工作流状态无效')
             output = run.get('output')
             if output is None or (isinstance(output, str) and not output.strip()):
-                raise WorkflowError(NO_MATERIALS_MESSAGE)
+                return None
             if not isinstance(output, str):
                 raise WorkflowError('HiAgent 响应缺少有效的 output 字符串')
             outputs = json.loads(output)
             if outputs is None:
-                raise WorkflowError(NO_MATERIALS_MESSAGE)
+                return None
             if not isinstance(outputs, dict) or not all(
                     isinstance(outputs.get(key), dict) for key in ('result', 'callbackResult')):
                 raise WorkflowError('HiAgent 缺少完整业务结果')
@@ -109,7 +124,7 @@ class DifyClient:
             raise
         except (httpx.HTTPError, asyncio.CancelledError) as error:
             event('HiAgent HTTP 传输异常', record, level=logging.WARNING,
-                  error_type=type(error).__name__, causes=network_causes(error),
+                  attempt=attempt, error_type=type(error).__name__, causes=network_causes(error),
                   phase=phase, status_code=status_code,
                   elapsed_ms=round((perf_counter() - started) * 1000, 2),
                   read_timeout_s=self.settings.read_timeout, connect_timeout_s=10)
