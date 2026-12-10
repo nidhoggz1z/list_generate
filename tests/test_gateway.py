@@ -275,6 +275,70 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                                 ('POST', 'hiagent.test'), ('POST', 'hiagent.test')])
         self.assertEqual(workflow_requests[0], workflow_requests[1])
 
+    async def test_uat_material_names_survive_the_full_gateway_callback(self):
+        from gateway.config import Settings
+        from gateway.main import create_app
+
+        task = dict(business(), cstNm='甲公司')
+        pdf = b'%PDF-1.7\nexample'
+        publish_date = '2026-12-10T00:00:00'
+        existing = dict(materialName='借款人-放款资料-保险保单（甲公司）（放款前须提供原件）',
+                        materialOwner='甲公司（借款人）', sourceSystem='GRC', policyBasis='原制度依据',
+                        publishDate=publish_date, publishDepartment='上海银行')
+        supplement = dict(materialName='借款人-产品专项及补充材料-评估报告（如涉及抵押，须提供评估报告）',
+                          materialOwner='', sourceSystem='批复决议', policyBasis='',
+                          publishDate=publish_date, publishDepartment='上海银行')
+        result = workflow_result(task)
+        product = result['data']['items'][0]
+        product.pop('productName')
+        result['data']['products'][0].pop('productName')
+        result['data']['generatedAt'] = '2026-12-10T00:00:00+00:00'
+        product['categories'] = [
+            dict(categoryId='1', categoryName='放款资料', children=[], materials=[
+                dict(existing, itemType='MATERIAL', applicability='APPLICABLE',
+                     requirement='放款前须提供原件', publishDate=publish_date.replace('T', ' '))]),
+            dict(categoryId='2', categoryName='产品专项及补充材料', materials=[], children=[
+                dict(categoryId='2.1', categoryName='批复要求', children=[], materials=[
+                    dict(supplement, itemType='MATERIAL', applicability='APPLICABLE',
+                         requirement='如涉及抵押，须提供评估报告', publishDate=publish_date.replace('T', ' '))])]),
+        ]
+        output = dict(result=result, callbackResult=dict(taskId=task['taskId'], taskStatus='DONE',
+                      generatedAt='2026-12-10T08:00:00', errorMsg='', checkListItems=[existing, supplement]))
+        calls, callbacks = [], []
+
+        async def upstream(request):
+            calls.append((request.method, request.url.host))
+            if request.url.host == 'images.test':
+                return httpx.Response(200, content=pdf)
+            payload = json.loads(json.loads(request.content)['InputData'])
+            data = json.loads(payload['businessData'])
+            self.assertEqual((data['taskId'], data['cstNm']), (task['taskId'], '甲公司'))
+            image = await client.get(data['replyImageUrl'])
+            self.assertEqual((image.status_code, image.content), (200, pdf))
+            return httpx.Response(200, json=dict(runId='UAT-1', status='success',
+                                  output=json.dumps(output, ensure_ascii=False)))
+
+        def receive_callback(request):
+            callbacks.append(json.loads(request.content))
+            return httpx.Response(200)
+
+        settings = Settings(storage_root=Path(self.directory.name), api_url='http://hiagent.test/sync',
+                            api_key='test', callback_url='http://cp.test/callback',
+                            image_platform_download_base_url='http://images.test/download http://images-backup.test/download',
+                            image_platform_au='test', image_platform_gateway_url='http://gateway.test')
+        app = create_app(settings, workflow_transport=httpx.MockTransport(upstream),
+                         callback_transport=httpx.MockTransport(receive_callback))
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
+            response = await client.post('http://gateway.test/api/v1/tasks', json=task)
+            self.assertEqual(response.status_code, 200)
+            await self.spin(lambda: len(callbacks) == 1)
+        self.assertEqual(calls, [('GET', 'images.test'), ('POST', 'hiagent.test')])
+        callback, = callbacks
+        materials = json.loads(callback.pop('paramsJson'))
+        self.assertEqual(callback, dict(taskId=task['taskId'], taskStCd=1, generatedAt='2026-12-10T08:00:00',
+                                       errorMsg=''))
+        self.assertEqual(materials, [dict(item, publishDate='2026-12-10') for item in (existing, supplement)])
+
     async def test_empty_workflow_retries_send_only_the_final_outcome(self):
         from gateway.config import Settings
         from gateway.main import create_app
