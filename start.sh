@@ -14,7 +14,6 @@ docker run -d --name "$gateway_name" --label "com.material-checklist.owner=$app_
     -p "$api_port:8000" -e TASK_STORAGE_ROOT=/app/gateway_storage \
     --mount "type=bind,source=$deploy_dir/gateway.env,target=/app/gateway.env,readonly" \
     --mount "type=bind,source=$deploy_dir/gateway_storage,target=/app/gateway_storage" \
-    --mount "type=bind,source=$deploy_dir/rules,target=/app/rules,readonly" \
     "$image_tag"
 printf 'CP input: http://SERVER:%s/api/v1/tasks\n' "$api_port"
 printf 'Workflow catalog: http://SERVER:%s/v1/checklist-files\n' "$api_port"

@@ -46,6 +46,8 @@ def copy_bank_context(root, stage, wheelhouse):
     if not wheels or any(p.is_symlink() or not p.is_file() for p in wheels):
         raise ValueError('离线 wheelhouse 为空或包含符号链接')
     sources = [root / 'Dockerfile.bank', root / '.dockerignore'] + rule_files(root)
+    sources += [p for p in (root / 'GRC材料清单').glob('*GRC材料清单.docx')
+                if not p.name.startswith(('~$', '._'))]
     for directory in ('gateway', 'service'):
         sources += [p for p in (root / directory).rglob('*') if p.is_file() and
                     (p.suffix == '.py' or p.name == 'requirements.txt') and
@@ -124,8 +126,6 @@ def prepare_bank_release(wheelhouse, tag, rp):
                            if not p.name.startswith(('~$', '._')))
         if not grc_files:
             raise ValueError('缺少 GRC 材料清单')
-        for source in grc_files:
-            copy_bank_file(source, context / 'rules' / 'grc' / source.name)
         runner_entry = 'scripts/bank-release.sh'
         copy_bank_file(ROOT / 'deploy/k8s/bank-release.sh', payload / runner_entry)
         archive_bank_files(payload / 'source.tar', context, 'source/material-checklist', 'w')

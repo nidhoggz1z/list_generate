@@ -6,7 +6,7 @@ USER root
 WORKDIR /app
 ENV PATH="/app/.venv/bin:${PATH}" \
     PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 GRC_RULES_DIR=/app/rules/grc
 COPY gateway/requirements.txt ./requirements.txt
 COPY offline/wheelhouse /tmp/wheelhouse
 RUN python3 -c "import sys; assert sys.version_info[:2] == (3, 12), '需要 Python 3.12'" \
@@ -16,6 +16,7 @@ RUN python3 -c "import sys; assert sys.version_info[:2] == (3, 12), '需要 Pyth
 COPY gateway/ ./gateway/
 COPY service/ ./service/
 COPY rules/ ./rules/
+COPY GRC材料清单/*GRC材料清单.docx ./rules/grc/
 RUN find /app/rules -type d -exec chmod 755 {} + \
     && find /app/rules -type f -exec chmod 644 {} +
 RUN (id -u appuser >/dev/null 2>&1 || useradd --create-home --uid 10001 appuser) \

@@ -77,9 +77,6 @@ spec:
             cpu: "1"
             memory: 1Gi
         volumeMounts:
-        - name: rules
-          mountPath: /app/rules
-          readOnly: true
         - name: storage
           mountPath: /app/gateway_storage
         startupProbe:
@@ -103,10 +100,6 @@ spec:
           timeoutSeconds: 5
           failureThreshold: 6
       volumes:
-      - name: rules
-        hostPath:
-          path: /haw/shb/data/material-checklist/rules
-          type: Directory
       - name: storage
         hostPath:
           path: /haw/shb/data/material-checklist/gateway_storage
