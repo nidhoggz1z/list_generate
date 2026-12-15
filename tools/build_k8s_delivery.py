@@ -46,8 +46,10 @@ def copy_bank_context(root, stage, wheelhouse):
     if not wheels or any(p.is_symlink() or not p.is_file() for p in wheels):
         raise ValueError('离线 wheelhouse 为空或包含符号链接')
     sources = [root / 'Dockerfile.bank', root / '.dockerignore'] + rule_files(root)
-    sources += [p for p in (root / 'GRC材料清单').glob('*GRC材料清单.docx')
-                if not p.name.startswith(('~$', '._'))]
+    # 旧版 BuildKit 要求 COPY 源路径为 ASCII，产品匹配仍使用原始中文文件名。
+    for source in (root / 'GRC材料清单').glob('*GRC材料清单.docx'):
+        if not source.name.startswith(('~$', '._')):
+            copy_bank_file(source, stage / 'GRC' / source.name)
     for directory in ('gateway', 'service'):
         sources += [p for p in (root / directory).rglob('*') if p.is_file() and
                     (p.suffix == '.py' or p.name == 'requirements.txt') and
@@ -122,9 +124,7 @@ def prepare_bank_release(wheelhouse, tag, rp):
         context = work / 'context'
         payload = work / 'payload'
         copy_bank_context(ROOT, context, wheelhouse)
-        grc_files = sorted(p for p in (ROOT / 'GRC材料清单').glob('*GRC材料清单.docx')
-                           if not p.name.startswith(('~$', '._')))
-        if not grc_files:
+        if not (context / 'GRC').is_dir():
             raise ValueError('缺少 GRC 材料清单')
         runner_entry = 'scripts/bank-release.sh'
         copy_bank_file(ROOT / 'deploy/k8s/bank-release.sh', payload / runner_entry)

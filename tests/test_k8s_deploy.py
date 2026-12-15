@@ -214,6 +214,10 @@ class BankBuildTests(DeliveryFixture, unittest.TestCase):
         self.wheels = self.root / 'downloads'
         self.wheels.mkdir()
         (self.wheels / 'fixture-1.0-py3-none-any.whl').write_bytes(b'offline-wheel')
+        grc = self.root / 'GRC材料清单'
+        grc.mkdir()
+        for name in ('产品甲GRC材料清单.docx', '~$产品甲GRC材料清单.docx', '._产品甲GRC材料清单.docx', '其他.docx'):
+            (grc / name).write_bytes(b'grc-rule')
         # Inputs outside the allowlist must never enter the transferable source package.
         (self.root / 'gateway.env').write_text('PRIVATE=do-not-package')
         (self.root / 'gateway' / 'local.env').write_text('PRIVATE=do-not-package')
@@ -264,6 +268,17 @@ if args[0]=='run' and 'tools/build_k8s_delivery.py' in args:
         self.assertFalse(any(n.endswith(('.sha256', 'SHA256SUMS')) for n in names))
         self.assertFalse(self.archive.with_name(self.archive.name + '.sha256').exists())
         self.assertTrue(list((self.source / 'offline' / 'wheelhouse').glob('*.whl')))
+
+    def test_bank_copy_paths_are_ascii_and_grc_filenames_are_preserved(self):
+        dockerfile = (self.source / 'Dockerfile.bank').read_text()
+        for line in dockerfile.splitlines():
+            if line.startswith('COPY '):
+                self.assertTrue(line.isascii(), line)
+        self.assertIn('COPY GRC/ ./rules/grc/', dockerfile)
+        self.assertFalse((self.source / 'GRC材料清单').exists())
+        grc = self.source / 'GRC'
+        self.assertEqual(list(grc.iterdir()), [grc / '产品甲GRC材料清单.docx'])
+        self.assertEqual((grc / '产品甲GRC材料清单.docx').read_bytes(), b'grc-rule')
 
     def test_bank_build_uses_prepared_version_base_and_container_python(self):
         result = subprocess.run(['bash', 'deploy/k8s/make-package.sh'], cwd=self.source,

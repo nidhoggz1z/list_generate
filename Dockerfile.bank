@@ -16,7 +16,7 @@ RUN python3 -c "import sys; assert sys.version_info[:2] == (3, 12), '需要 Pyth
 COPY gateway/ ./gateway/
 COPY service/ ./service/
 COPY rules/ ./rules/
-COPY GRC材料清单/*GRC材料清单.docx ./rules/grc/
+COPY GRC/ ./rules/grc/
 RUN find /app/rules -type d -exec chmod 755 {} + \
     && find /app/rules -type f -exec chmod 644 {} +
 RUN (id -u appuser >/dev/null 2>&1 || useradd --create-home --uid 10001 appuser) \
