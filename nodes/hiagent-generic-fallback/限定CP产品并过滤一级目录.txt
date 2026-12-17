@@ -1,0 +1,783 @@
+# HiAgent「限定 CP 产品并过滤一级目录」完整节点代码。可全选替换。
+# 仅包含此节点使用的函数，运行时直接加载。
+
+import asyncio
+from decimal import Decimal
+import unicodedata
+
+
+class MaterialFactError(Exception):
+    """Invalid extraction or business context."""
+
+
+ALIASES = {'担保': '担保方式', '额度': '金额', '借款人名称': '客户名称',
+           'cstNm': '客户名称', 'gnrNm': '担保人姓名', 'subcontractNum': '从合同编号',
+           'cltlTp': '押品类型', 'cltlNm': '押品名称', 'ctrTamt': '金额',
+           'ccy': '币种', 'contractNum': '主合同编号', 'grtstlRcmbNm': '担保方式',
+           'primGrtstlNm': '主担保方式', '合同金额': '金额', '担保人名称': '担保人姓名',
+           '授信期限': '期限', '贷款期限': '期限'}
+
+
+IDENTITIES = {'客户名称': 'customer', '担保人姓名': 'guarantor',
+              '共同担保人姓名': 'jointGuarantor', '从合同编号': 'subcontract',
+              '押品存在': 'collateral', '押品名称': 'collateral', '押品类型': 'collateral'}
+
+
+NESTED = {'subcontracts', 'jntGnrInfs', 'SubcontractCollateralRels'}
+
+
+ROLES = {'guarantor': '担保人', 'jointGuarantor': '共同担保人',
+         'subcontract': '从合同', 'collateral': '押品'}
+
+LIST_FIELDS = {'jointGuarantor': 'jntGnrInfs', 'collateral': 'SubcontractCollateralRels'}
+
+CP_OBJECT_TYPES = {
+    '自然人': '自然人', '个人': '自然人', '机构': '机构', '企业': '机构',
+    '不动产': '不动产', '房产': '不动产', '房屋': '不动产', '厂房': '不动产', '土地使用权': '不动产',
+    '动产': '动产', '车辆': '动产', '设备': '动产', '船舶': '动产', '存货': '动产',
+    '权利': '权利', '应收账款': '权利', '股权': '权利', '知识产权': '权利', '存单': '权利',
+}
+
+
+def _resolve_material_facts(approval, business_data, cancel_check=lambda: False):
+    """Return products, effective facts and ordered objects with parentKey links.
+
+    JSON paths identify objects even without names/IDs. Unscoped JSON objects
+    apply to every PDF product (user decision 2026-10-23). PDF product scopes
+    stay separate; empty PDF product applies globally. CP facts have priority.
+    A supplied CP list defines membership, while PDF facts can fill missing fields.
+    Raw code/extension fields remain opaque. Inputs are never mutated.
+    """
+    def check():
+        if cancel_check():
+            raise asyncio.CancelledError()
+
+    check()
+    try:
+        business = deepcopy(business_data)
+        products = deepcopy(approval['products'])
+        names = [p['productName'] for p in products]
+        if not names or any(not isinstance(n, str) or not n.strip() for n in names) or len(set(names)) != len(names):
+            raise ValueError()
+        pdf = deepcopy(approval['facts'])
+        for f in pdf:
+            if (f['productName'] and f['productName'] not in names
+                    or type(f['present']) is not bool or type(f['negated']) is not bool
+                    or not isinstance(f['subject'], str) or not isinstance(f['name'], str)
+                    or not f['name'].strip() or not isinstance(f['value'], str)
+                    or type(f['page_number']) is not int or f['page_number'] < 1
+                    or not isinstance(f['source'], str)
+                    or f['present'] and (not f['value'].strip() or not f['source'].strip())
+                    or not f['present'] and (f['negated'] or f['value'] or f['source'])):
+                raise ValueError()
+            f['name'] = ALIASES.get(f['name'], f['name'])
+        pdf.sort(key=lambda f: f['page_number'])
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise MaterialFactError('批复事实或业务上下文无效') from None
+    all_facts, all_objects = [], []
+    for product in names:
+        check()
+        objects, resolved, scopes, supplied_by_parent = [], {}, {}, {}
+        subcontracts = business.get('subcontracts')
+        supplied_lists = set()
+        if isinstance(subcontracts, list):
+            supplied_lists.add('subcontract')
+            if not subcontracts or any(sub.get('gnrNm', '').strip() or sub.get('gnrId', '').strip()
+                                       for sub in subcontracts):
+                supplied_lists.add('guarantor')
+            for kind, field in LIST_FIELDS.items():
+                if not subcontracts or any(isinstance(sub.get(field), list) for sub in subcontracts):
+                    supplied_lists.add(kind)
+
+        def new_object(kind, path, name='', parent='', aliases=()):
+            obj = dict(objectKey=f'{names.index(product)}:{path}', productName=product,
+                       kind=kind, name=name, parentKey=parent, source=path, present=True,
+                       aliases=[a for a in aliases if a])
+            if kind == 'collateral':
+                obj['typeState'] = 'unknown'
+            objects.append(obj)
+            return obj
+
+        def put(name, value, obj, source, origin='JSON', present=True, negated=False, page=None, types=()):
+            name = ALIASES.get(name, name)
+            key = (obj['objectKey'], name)
+            previous = resolved.get(key)
+            if previous and previous['present']:
+                if not present:
+                    return
+                if origin == 'PDF' and previous['origin'] == 'JSON':
+                    if not negated and value == previous['value'] and not previous['objectTypes']:
+                        previous['objectTypes'] = list(types)
+                    return
+            fact = dict(name=name, value=deepcopy(value), present=present, negated=negated,
+                        state='unknown' if not present else 'explicit-negative' if negated else 'present',
+                        origin=origin, source=source, page_number=page, productName=product,
+                        subject=obj['name'], objectKey=obj['objectKey'], objectTypes=list(types))
+            resolved[key] = fact
+            if name in ('客户名称', '担保人姓名', '共同担保人姓名', '押品名称', '从合同编号') and present and not negated:
+                obj['name'] = value
+            if name == '押品类型' and obj['kind'] == 'collateral':
+                obj['typeState'] = fact['state']
+
+        def json_fields(data, obj, path, renames=None):
+            for key, value in data.items():
+                check()
+                if (key in NESTED or value is None or isinstance(value, str) and not value.strip()
+                        or value == [] or value == {}):
+                    continue
+                field = (renames or {}).get(key, key)
+                field_type = CP_OBJECT_TYPES.get(value.strip()) if isinstance(value, str) and (
+                    field in ('cltlTp', '押品类型', '对象类型', '客户类型', '主体类型', '担保人类型')
+                ) else None
+                put(field, value, obj, f'{path}.{key}', types=[field_type] if field_type else [])
+
+        customer = new_object('customer', '$', business.get('cstNm', ''), aliases=[business.get('cstId', ''), '借款人', '客户', ''])
+        json_fields(business, customer, '$')
+        for i, sub in enumerate(subcontracts or []):
+            check()
+            path = f'$.subcontracts[{i}]'
+            parent = new_object('subcontract', path, sub.get('subcontractNum', ''), customer['objectKey'])
+            held = supplied_by_parent[parent['objectKey']] = {
+                kind for kind, field in LIST_FIELDS.items() if isinstance(sub.get(field), list)
+            }
+            json_fields({k: v for k, v in sub.items() if k not in ('gnrNm', 'gnrId')}, parent, path)
+            if sub.get('gnrNm', '').strip() or sub.get('gnrId', '').strip():
+                held.add('guarantor')
+                obj = new_object('guarantor', path + '.guarantor', sub.get('gnrNm', ''), parent['objectKey'], [sub.get('gnrId', '')])
+                json_fields({k: sub[k] for k in ('gnrNm', 'gnrId') if k in sub}, obj, path)
+            for j, joint in enumerate(sub.get('jntGnrInfs') or []):
+                if not any(isinstance(v, str) and v.strip() for v in joint.values()):
+                    continue
+                joint_path = f'{path}.jntGnrInfs[{j}]'
+                obj = new_object('jointGuarantor', joint_path, joint.get('cstNm', ''), parent['objectKey'], [joint.get('cstId', '')])
+                json_fields(joint, obj, joint_path, {'cstNm': '共同担保人姓名'})
+            for j, collateral in enumerate(sub.get('SubcontractCollateralRels') or []):
+                if not any(collateral.get(k, '').strip() for k in ('cltlId', 'cltlTp', 'cltlNm')):
+                    continue
+                cl_path = f'{path}.SubcontractCollateralRels[{j}]'
+                obj = new_object('collateral', cl_path, collateral.get('cltlNm', ''), parent['objectKey'], [collateral.get('cltlId', '')])
+                json_fields(collateral, obj, cl_path)
+                if not collateral.get('cltlTp', '').strip():
+                    put('押品类型', '', obj, cl_path + '.cltlTp', present=False)
+
+        cp_objects = {obj['objectKey'] for obj in objects}
+        cp_collateral = any(obj['kind'] == 'collateral' for obj in objects)
+        cp_guarantee = cp_collateral or any(obj['kind'] in ('guarantor', 'jointGuarantor') for obj in objects)
+        complete_collateral_list = isinstance(subcontracts, list) and all(
+            isinstance(sub.get(LIST_FIELDS['collateral']), list) for sub in subcontracts
+        )
+        if cp_collateral or complete_collateral_list:
+            put('押品存在', '是' if cp_collateral else '否', customer, '$.subcontracts',
+                negated=not cp_collateral)
+
+        def matches_identity(fact, obj):
+            names = [obj['name'], *obj['aliases']]
+            return any(value and value in names for value in (fact['subject'], fact['value']))
+
+        def pdf_parent(fact):
+            ref = fact.get('parentRef', '')
+            if not ref:
+                return ''
+            matches = [obj['objectKey'] for obj in objects if obj['kind'] == 'subcontract'
+                       and ref in [obj['name'], *obj['aliases']]]
+            return matches[0] if len(matches) == 1 else ''
+
+        def members_supplied(kind, parent):
+            if kind in ROLES and kind != 'subcontract' and parent in supplied_by_parent:
+                return kind in supplied_by_parent[parent]
+            return kind in supplied_lists
+
+        rejected_subjects = set()
+        for fact in pdf:
+            if fact['productName'] not in ('', product) or not fact['present'] or fact['negated']:
+                continue
+            kind = IDENTITIES.get(fact['name'])
+            parent = pdf_parent(fact)
+            if kind == 'customer':
+                for alias in (fact['subject'], fact['value']):
+                    if alias and alias not in customer['aliases']:
+                        customer['aliases'].append(alias)
+            elif members_supplied(kind, parent) and not any(
+                obj['kind'] == kind and (not parent or obj['parentKey'] == parent)
+                and matches_identity(fact, obj) for obj in objects
+            ):
+                rejected_subjects.update((parent, value) for value in (fact['subject'], fact['value'])
+                                         if value and value != ROLES.get(kind))
+
+        # Only exact identities, including shared IDs, can fill a CP object.
+        for index, fact in enumerate(pdf):
+            check()
+            if fact['productName'] and fact['productName'] != product:
+                continue
+            subject, name = fact['subject'], fact['name']
+            kind = IDENTITIES.get(name)
+            parent = pdf_parent(fact)
+            if fact.get('parentRef') and not parent and 'subcontract' in supplied_lists:
+                continue
+            in_scope = [obj for obj in objects if not parent or obj['parentKey'] == parent]
+            if fact['negated'] and name == '担保方式' and cp_guarantee:
+                continue
+            if (parent, subject) in rejected_subjects and not any(
+                subject == obj['name'] or subject in obj['aliases'] for obj in in_scope if obj['objectKey'] in cp_objects
+            ):
+                continue
+            candidates = [o for o in in_scope if subject and (subject == o['name'] or subject in o['aliases'])
+                          and (kind is None or o['kind'] == kind)]
+            if kind and not candidates and name != '客户名称':
+                candidates = [o for o in in_scope if o['kind'] == kind and fact['value'] and
+                              fact['value'] in [o['name'], *o['aliases']]]
+            general = subject in ('', '借款人', '客户', customer['name'], *customer['aliases'])
+            if kind and subject == ROLES.get(kind):
+                candidates = [o for o in in_scope if o['kind'] == kind]
+            if (parent, subject, kind) in scopes:
+                candidates = [scopes[(parent, subject, kind)]]
+            if name == '客户名称' or general and (fact['negated'] or name == '押品存在'):
+                obj = customer
+            elif len(candidates) == 1:
+                obj = candidates[0]
+            elif len(candidates) > 1:
+                obj = new_object('subject', f'pdf:{index}', subject, aliases=[subject])
+                obj['relatedObjectKeys'] = [o['objectKey'] for o in candidates]
+            elif not fact['present']:
+                obj = customer if general else new_object('subject', f'pdf:{index}', subject)
+            elif members_supplied(kind, parent):
+                continue
+            elif kind:
+                obj = new_object(kind, f'pdf:{index}', subject if subject not in ('借款人', '客户') else '',
+                                 parent=parent, aliases=[subject])
+            elif general:
+                obj = customer
+            else:
+                obj = new_object('subject', f'pdf:{index}', subject, aliases=[subject])
+            if fact['negated'] and members_supplied(kind, parent) and obj['objectKey'] in cp_objects:
+                continue
+            if obj['kind'] == 'subject' and subject:
+                scopes[(parent, subject, kind)] = obj
+            put(name, fact['value'], obj, fact['source'], 'PDF', fact['present'], fact['negated'],
+                fact['page_number'], fact.get('objectTypes', ()))
+
+        presence = resolved.get((customer['objectKey'], '押品存在'))
+        if (presence and presence['present'] and not presence['negated']
+                and 'collateral' not in supplied_lists and not any(o['kind'] == 'collateral' for o in objects)):
+            new_object('collateral', 'pdf:collateral')['source'] = presence['source']
+
+        # A factual denial in the PDF can exclude PDF-only objects.
+        removed = set()
+        for fact in resolved.values():
+            if fact['origin'] != 'PDF' or not fact['negated']:
+                continue
+            obj = next(o for o in objects if o['objectKey'] == fact['objectKey'])
+            if fact['name'] == '担保方式' and obj is customer:
+                removed.update(o['objectKey'] for o in objects if o['kind'] in ('subcontract', 'guarantor', 'jointGuarantor', 'collateral'))
+            elif fact['name'] == '担保方式' and obj['kind'] in ('guarantor', 'jointGuarantor'):
+                removed.add(obj['objectKey'])
+            elif obj is customer and fact['name'] in ('押品存在', '担保人姓名', '共同担保人姓名'):
+                role = IDENTITIES[fact['name']]
+                removed.update(o['objectKey'] for o in objects if o['kind'] == role)
+            elif fact['name'] in ('押品存在', '担保人姓名', '共同担保人姓名'):
+                removed.add(obj['objectKey'])
+        removed.difference_update(cp_objects)
+        for obj in objects:
+            if obj['objectKey'] in removed and any(f['objectKey'] == obj['objectKey'] and f['origin'] == 'PDF' and f['negated'] for f in resolved.values()):
+                # Keep a source scope for explicit denial, without an applicable object.
+                obj.update(kind='subject', present=False)
+                obj.pop('typeState', None)
+            if obj['objectKey'] not in removed or not obj['present']:
+                if obj['parentKey'] in removed:
+                    obj['parentKey'] = ''
+                if 'relatedObjectKeys' in obj:
+                    obj['relatedObjectKeys'] = [k for k in obj['relatedObjectKeys'] if k not in removed]
+                obj['aliases'] = [alias for alias in obj['aliases'] if alias and alias != obj['name']]
+                all_objects.append(obj)
+        names_by_key = {obj['objectKey']: obj['name'] for obj in objects}
+        for fact in resolved.values():
+            fact['subject'] = names_by_key[fact['objectKey']]
+        all_facts.extend(f for f in resolved.values() if f['objectKey'] not in removed or f['origin'] == 'PDF' and f['negated'])
+    check()
+    return dict(products=products, facts=all_facts, objects=all_objects)
+
+
+from copy import deepcopy
+
+
+IDENTITY=('bsnEvtId','userNo','taskId')
+
+
+def _load(value):
+    return json.loads(value) if isinstance(value,str) else deepcopy(value)
+
+
+def _require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _string(value, label, nonblank=False):
+    _require(isinstance(value,str) and (not nonblank or bool(value.strip())), label+' 必须是'+('非空' if nonblank else '')+'字符串')
+    return value
+
+
+def resolve_context(approval,business):
+    """Use the current high-code fact resolver without cross-task shared state."""
+    adapted=deepcopy(approval)
+    for fact in adapted['facts']:
+        fact['page_number']=1  # Whole-document text from the existing Dify extractor.
+    return _resolve_material_facts(adapted,business)
+
+
+import re
+
+
+from datetime import datetime, timedelta, timezone
+
+
+CALLBACK_ZONE = timezone(timedelta(hours=8))
+
+
+CALLBACK_ITEM_FIELDS = ('materialName', 'sourceSystem', 'policyBasis', 'publishDate', 'publishDepartment')
+
+
+def callback_time(value):
+    parsed = datetime.fromisoformat(value) if isinstance(value, str) else value
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=CALLBACK_ZONE)
+    return parsed.astimezone(CALLBACK_ZONE)
+
+
+def _callback_iso(value):
+    return value.replace(tzinfo=None).isoformat(timespec='seconds')
+
+
+def _callback_publish_date(value, completed):
+    text = value.strip().rstrip('。.;； ') if isinstance(value, str) else ''
+    try:
+        return _callback_iso(callback_time(text))
+    except ValueError:
+        pass
+    normalized = re.sub(r'\s+', '', text).replace('年', '-').replace('月', '-').replace('日', '')
+    normalized = normalized.replace('/', '-').replace('.', '-').rstrip('-')
+    match = re.fullmatch(r'(\d{4})(?:-(\d{1,2}))?(?:-(\d{1,2}))?', normalized)
+    if match:
+        year, month, day = match.groups()
+        try:
+            return _callback_iso(datetime(int(year), int(month or 1), int(day or 1)))
+        except ValueError:
+            pass
+    return _callback_iso(completed.replace(hour=0, minute=0, second=0, microsecond=0))
+
+
+def build_callback(task_id, status, completed_at, materials=(), error_msg=''):
+    completed = callback_time(completed_at)
+    if status not in ('DONE', 'FAILED'):
+        raise ValueError('无效的回调终态')
+    items = []
+    if status == 'DONE':
+        for material in materials:
+            item = {key: material[key] for key in CALLBACK_ITEM_FIELDS}
+            item['publishDate'] = _callback_publish_date(item['publishDate'], completed)
+            items.append(item)
+    return dict(taskId=task_id, taskStatus=status, generatedAt=_callback_iso(completed),
+                errorMsg=error_msg, checkListItems=items)
+
+
+import json
+
+
+from datetime import datetime, timezone
+
+
+def matches_stage(title, stage):
+    requested = ''.join(stage.split()).replace('放贷', '放款').split('、')
+    directory = [word for word in ('放款', '签约') if word in title]
+    return not directory or any(word in requested for word in directory)
+
+
+def _refactor_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+
+
+def _refactor_bundle(document, selected, product, stage, phrases):
+    filename = selected['fileName']
+    _require(document['fileName'] == filename, '返回的文件名不一致')
+    content = _string(document['content'], 'Word 正文', True)
+    categories = []
+
+    def collect(node, parent):
+        path = parent + [dict(categoryId=node['categoryId'], categoryName=node['categoryName'])]
+        categories.append(path)
+        for child in node['children']:
+            collect(child, path)
+
+    for root in document['categories']:
+        if matches_stage(root['categoryName'], stage):
+            collect(root, [])
+    retained = {(path[0]['categoryId'], path[0]['categoryName']) for path in categories}
+    offset = 0
+    parts = []
+    for section in document['sections']:
+        start, end = section['start'], section['end']
+        _require(type(start) is int and type(end) is int and start == offset < end <= len(content),
+                 '清单正文区间不完整')
+        if section['categoryId'] is None or (section['categoryId'], section['categoryName']) in retained:
+            parts.append(content[start:end])
+        offset = end
+    _require(offset == len(content), '清单正文区间不完整')
+
+    rules = []
+    for source in document['rules']:
+        root = source['groups'][0] if source['groups'] else None
+        if root and (root['sourceRuleId'], root['title']) not in retained:
+            continue
+        _require(source['productName'] == selected['productName'], '规则产品不一致')
+        rules.append(dict(source, productName=product,
+                          ruleKey=_refactor_json([product, source['sourcePosition']])))
+    _require(len(rules) == len({rule['ruleKey'] for rule in rules}), '清单规则重复')
+    return dict(documents=[dict(name=product, filename=filename, content=''.join(parts))],
+                rules=rules, categories={product: categories}, phraseLibrary=phrases)
+
+
+def _refactor_failure(business, message):
+    result = dict(**{key: business.get(key, '') for key in IDENTITY}, status='FAILED', reason=message)
+    return result, build_callback(result['taskId'], 'FAILED', datetime.now(timezone.utc), error_msg=message)
+
+
+def _model_rows(value):
+    return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
+
+
+OBJECT_TYPES = ('自然人', '机构', '不动产', '动产', '权利')
+WORD_BATCH_SIZE = 10
+
+
+REALTY_TYPES = (
+    ('在建工程', r'在建工程'),
+    ('土地使用权', r'土地使用权'),
+    ('期房', r'期房|预售房'),
+    ('现房', r'现房'),
+    ('房产', r'房地产|房产|房屋|住宅|商铺|办公楼|写字楼|厂房|商业用房|别墅'),
+    ('不动产', r'不动产'),
+)
+PROPERTY_PLEDGE = re.compile(r'(?:以|用|提供)([^，,。；;\n]{1,100}?)(?:办理抵押|进行抵押|作(?:为)?抵押|为抵押物|抵押担保|抵押)')
+NO_PLEDGE = re.compile(r'不得|禁止|(?:不|未|无|取消|撤销|拟|若|如|可)(?:再|予|拟|计划|以|用|提供|办理|设置|采用|涉及|新增|有|作|抵押)')
+
+
+def _plain(text):
+    return ''.join(text.split())
+
+
+def _property_type(text):
+    return next((kind for kind, expr in REALTY_TYPES if re.search(expr, text)), '')
+
+
+def _literal_excerpt(quote, text):
+    if quote and quote in text:
+        return quote
+    needle = _plain(quote)
+    if not needle:
+        return ''
+    positions = [i for i, char in enumerate(text) if not char.isspace()]
+    compact = ''.join(text[i] for i in positions)
+    start = compact.find(needle)
+    return text[positions[start]:positions[start + len(needle) - 1] + 1] if start >= 0 else ''
+
+
+def _complete_property_facts(facts, text, product, known_products, aliases):
+    typed = {_plain(fact['subject']) for fact in facts if fact['name'] == '押品类型'
+             and (fact['present'] or fact['negated'])}
+    named = {_plain(fact['value']) for fact in facts if fact['name'] == '押品名称'
+             and fact['present'] and fact['value']}
+    corrections = []
+    for fact in facts:
+        if fact['name'] not in ('押品名称', '押品类型') or not fact['present'] or fact['negated']:
+            continue
+        subject, quote = _plain(fact['subject']), fact['source']
+        kind = _property_type(fact['value'])
+        if fact['name'] == '押品类型':
+            if kind:
+                fact['objectTypes'] = ['不动产']
+            continue
+        if not kind and subject:
+            clause = next((part for part in re.split(r'[。；;，,]', quote)
+                           if subject in _plain(part)), '')
+            if clause and not NO_PLEDGE.search(clause):
+                kind = _property_type(clause)
+        if kind and subject and subject not in typed:
+            corrections.append(dict(fact, name='押品类型', value=kind, objectTypes=['不动产']))
+            fact['objectTypes'] = ['不动产']
+            typed.add(subject)
+    facts.extend(corrections)
+
+    # Use a literal mortgage clause only when its product scope is established.
+    one_product = bool(known_products) and known_products <= aliases
+    for clause in re.split(r'[。；;！？!?]', text):
+        if (not one_product and not any(name and name in clause for name in aliases)
+                or NO_PLEDGE.search(clause)):
+            continue
+        declarations = re.finditer(r'(?:抵押物|抵押品|抵押房产|押品名称)\s*(?:为|[：:|])\s*([^，,。；;|\n]{1,100})', clause)
+        for match in [*PROPERTY_PLEDGE.finditer(clause), *declarations]:
+            quote = match[0].strip()
+            name = match[1].strip()
+            kind = _property_type(name)
+            compact_name = _plain(name)
+            if not kind or not compact_name or re.search(r'[、/]|或|以及', name):
+                continue
+            if any(ident in compact_name or compact_name in ident for ident in named | typed if ident):
+                continue
+            common = dict(productName=product, subject=name, present=True, negated=False,
+                          source=quote, page_number=1, objectTypes=['不动产'])
+            facts.extend([dict(common, name='押品名称', value=name),
+                          dict(common, name='押品类型', value=kind)])
+            named.add(compact_name)
+
+
+def _refactor_approval(value, text, cp_name, checklist_name):
+    try:
+        model = _load(value)
+    except ValueError:
+        model = {}
+    if not isinstance(model, dict):
+        model = {}
+
+    products = _model_rows(model.get('products'))
+    matched = [row for row in products if row.get('productName') == cp_name]
+    if not matched:
+        matched = [row for row in products if row.get('productName') == checklist_name]
+
+    origin = matched[0]['productName'] if matched else cp_name
+    extracted = origin
+    product_source = ''
+    credit_records = []
+    if matched:
+        raw_name = matched[0].get('extractedProductName')
+        if isinstance(raw_name, str) and raw_name.strip() == origin:
+            extracted = raw_name
+        source = matched[0].get('source')
+        if isinstance(source, str):
+            product_source = source
+        for row in matched:
+            records = row.get('creditRecords', row.get('conditions', []))
+            if isinstance(records, list):
+                credit_records.extend(records)
+
+    facts = []
+    for row in _model_rows(model.get('facts')):
+        product_scope = row.get('productName')
+        name = row.get('name')
+        scopes = ('', origin, cp_name, checklist_name) if name in (
+            '指定产品总金额', '指定产品分笔金额', '收入类型', '借款人类型', '支付方式',
+            '押品名称', '押品类型', '押品存在') else ('', origin)
+        if product_scope not in scopes:
+            continue
+        subject = row.get('subject', '')
+        if not isinstance(name, str) or not name.strip() or not isinstance(subject, str):
+            continue
+
+        present = row.get('present', True)
+        negated = row.get('negated', False)
+        if type(present) is not bool or type(negated) is not bool:
+            continue
+
+        fact_value = row.get('value', '')
+        source = row.get('source', '')
+        if type(fact_value) in (int, float):
+            fact_value = str(fact_value)
+        if not isinstance(fact_value, str) or not isinstance(source, str):
+            continue
+        if present and name in ('押品名称', '押品类型', '押品存在'):
+            source = _literal_excerpt(source, text)
+        if present and (not fact_value.strip() or not source.strip() or source not in text):
+            continue
+        if not present and (fact_value or source or negated):
+            continue
+
+        submitted_types = row.get('objectTypes')
+        object_types = []
+        if present and not negated and source in text and isinstance(submitted_types, list):
+            object_types = [kind for kind in OBJECT_TYPES if kind in submitted_types]
+        facts.append(dict(name=name, value=fact_value, productName=cp_name if product_scope else '',
+                          subject=subject, present=present, negated=negated, source=source,
+                          page_number=1, objectTypes=object_types))
+        parent_ref = row.get('parentRef')
+        if isinstance(parent_ref, str) and parent_ref.strip() and parent_ref.strip() in source:
+            facts[-1]['parentRef'] = parent_ref.strip()
+
+    known_products = {row['productName'] for row in products if isinstance(row.get('productName'), str)}
+    _complete_property_facts(facts, text, cp_name, known_products, {cp_name, checklist_name})
+    target = dict(productName=cp_name, extractedProductName=extracted,
+                  creditRecords=credit_records, source=product_source)
+    return dict(text=text, products=[target], facts=facts,
+                pages=[dict(page_number=1, text=text, tables=[])],
+                productNameSource='PDF' if matched else 'CP')
+
+
+_CNY_AMOUNT = re.compile(r'(?<![\d.,])(?:人民币|RMB|CNY|[¥￥])?\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*(亿元?|万元?|元)(?![整]?美[元金]|港元|欧元)')
+
+
+def _product_total(facts, product):
+    totals, tranches = set(), {}
+    for fact in facts:
+        name = fact['name']
+        if (name not in ('指定产品总金额', '指定产品分笔金额') or fact['productName'] != product
+                or not fact['present'] or fact['negated']):
+            continue
+        value = unicodedata.normalize('NFKC', fact['value']).strip()
+        quote = unicodedata.normalize('NFKC', fact['source'])
+        match = _CNY_AMOUNT.fullmatch(value)
+        if not match or re.search(r'批复(?:文件)?总(?:金额|额)|全部产品合计|整体授信总额', quote):
+            continue
+        def amount(m):
+            units = {'亿': 100000000, '万': 10000, '元': 1}
+            return Decimal(m[1].replace(',', '')) * units[m[2][0]]
+        number = amount(match)
+        if not any(amount(candidate) == number for candidate in _CNY_AMOUNT.finditer(quote)):
+            continue
+        if name == '指定产品总金额':
+            totals.add(number)
+        else:
+            tranches[(''.join(quote.split()), number)] = number
+    if totals:
+        return next(iter(totals)) if len(totals) == 1 else None
+    return sum(tranches.values()) if tranches else None
+
+
+def _apply_material_scope(approval, context, business, checklist_product=None):
+    customer = next(obj for obj in context['objects'] if obj['kind'] == 'customer')
+    product = business['aspdNm']
+    facts = context['facts']
+    observed = [fact for fact in facts if fact['present'] and not fact['negated']]
+
+    def add(obj, name, value, source, types=()):
+        facts.append(dict(name=name, value=value, source=source, origin='RULE',
+            present=True, negated=False, state='present', page_number=None, productName=product,
+            subject=obj['name'], objectKey=obj['objectKey'], objectTypes=list(types)))
+
+    borrower_types = [fact for fact in observed if fact['objectKey'] == customer['objectKey']
+                      and fact['name'] in ('借款人类型', '客户类型', '主体类型', '对象类型')]
+    borrower_types = [fact for fact in borrower_types if fact['origin'] == 'JSON'] or borrower_types
+    is_company = re.search(r'公司(?:[（(].*[）)])?$|集团$', customer['name']) or any(
+        re.search(r'公司|企业', str(fact['value'])) for fact in borrower_types)
+    if is_company:
+        add(customer, '借款人类型', '公司', '已识别公司借款人', ('机构',))
+
+
+    total = _product_total(approval['facts'], product)
+    if total is not None:
+        add(customer, '指定产品统计金额（元）', format(total, 'f'), '按有原文证据的指定产品总额或分笔金额汇总')
+    payment_facts = [fact for fact in observed
+                     if fact['name'] in ('支付方式', '贷款支付方式', '贷款资金支付方式', 'crlnFndsPymdNm')
+                     and isinstance(fact['value'], str) and fact['value'].strip()
+                     and not re.match(r'^\s*(?:如|若|待|暂|未|不|禁止|未知|无|可选择)|^\s*(?:其他|任选)\s*$', fact['value'])
+                     and not ('或' in fact['value'] and '自主' in fact['value'] and '受托' in fact['value'])]
+    payment = next((fact for fact in payment_facts if fact['origin'] == 'JSON'),
+                   payment_facts[0] if payment_facts else None)
+    if payment:
+        facts.append(dict(payment, name='有效支付方式'))
+    elif total is not None:
+        mode = '受托支付' if total >= 10000000 else '自主支付'
+        add(customer, '有效支付方式', mode, '支付方式缺失，按指定产品金额及1000万元阈值推定')
+
+    def positive(f):
+        return f['present'] and not f['negated']
+
+    def denied(value):
+        return re.search(r'未|不|无|取消|撤销|免于|否|拟|若|假设|示例', str(value))
+
+    rent = next((f for f in observed + approval['facts'] if positive(f)
+                 and f['name'] in ('收入类型','租金收入','应收账款来源','押品类型','押品名称','还款来源','第一还款来源','收入来源')
+                 and ('租金收入' in str(f['value']) or (f['name']=='租金收入' and f['value'] in ('是','有')))
+                 and not denied(str(f['value']).replace('不动产',''))), None)
+    if rent:
+        if not any(f['name']=='收入类型' and f['value']=='租金收入' for f in observed):
+            add(customer, '收入类型', '租金收入', rent['source'])
+        add(customer, '应收账款来源', '租金收入', rent['source'], ('权利',))
+    if (checklist_product or product) != '经营性物业贷款':
+        return
+
+    assets = {o['objectKey'] for o in context['objects'] if o['present'] and o['kind']=='collateral'}
+    typed = [f for f in observed if f['objectKey'] in assets and f['name']=='押品类型']
+    guarantees = [f for f in observed if f['name'] in ('担保方式','主担保方式','抵押方式','质押方式')]
+    def confirmed(f, word):
+        return word in str(f['value']) and not denied(str(f['value']).replace('不动产',''))
+    # 明确否定优先于租金收入的默认映射。仅派生材料判断事实，不虚构 CP 押品。
+    disallow = any(f['present'] and
+        (f['name'] in ('应收账款质押','租金收入质押','租金质押') or
+         (f['name'] in ('担保方式','质押方式','主担保方式','押品类型') and
+          re.search('应收账款|租金',str(f['value'])+f['subject']) and '质押' in str(f['value'])+f['source']))
+        and (f['negated'] or denied(f['value'])) for f in facts + approval['facts'])
+    pledge = any(confirmed(f,'应收账款') or confirmed(f,'租金收入') for f in typed) or any(
+        confirmed(f,'质押') and re.search('应收账款|租金',str(f['value'])+f['subject']) for f in guarantees)
+    pledge = pledge or any(f['name'] in ('应收账款质押','租金收入质押','租金质押') and f['value'] in ('是','有','已办理') for f in observed)
+    if disallow:
+        add(customer,'明确不质押应收账款','是','本笔明确排除租金或应收账款质押')
+    if (rent or pledge) and not disallow:
+        add(customer,'有效应收账款质押','是','租金收入默认按应收账款质押判断' if rent else '已明确应收账款质押',('权利',))
+
+    mortgage = any(confirmed(f,'抵押') for f in guarantees) or any(
+        f['name'] in ('抵押品存在','抵押物存在','有抵押品') and f['value'] in ('是','有',True) for f in observed)
+    for f in typed:
+        value = str(f['value'])
+        types = set(f['objectTypes']) | {CP_OBJECT_TYPES.get(value)}
+        if denied(value.replace('不动产','')):
+            continue
+        if '不动产' in types or (('动产' in types or '抵押' in value) and '质押' not in value and not any(
+                confirmed(g,'质押') and not confirmed(g,'抵押') for g in guarantees)):
+            mortgage = True
+    if mortgage:
+        add(customer,'有效抵押品存在','是','已识别抵押品或抵押担保方式')
+
+
+def dify_main(state, value, body, status, phrases):
+    data = _load(state) if state else {}
+    business = data.get('businessData', {})
+    out = dict(ok='yes', needs_match='no', request='', batches=[], answer='', result={}, callbackResult={},
+               **{key: '' for key in (*IDENTITY, 'aspdNm', 'prcsStage', 'replyImageUrl')})
+
+    if isinstance(status, str) and status.strip() == '200':
+        status = 200
+
+    try:
+        _require(status == 200, 'Word 文件读取失败')
+        selected = data['selected']
+        alias = business['aspdNm'] if selected.get('fallback') else selected['productName']
+        data['approval'] = _refactor_approval(value, data.pop('markdown'), business['aspdNm'], alias)
+        data['bundle'] = _refactor_bundle(_load(body), data['selected'], business['aspdNm'],
+                                          business['prcsStage'], _load(phrases))
+        data['context'] = resolve_context(data['approval'], business)
+        _apply_material_scope(data['approval'], data['context'], business, data['selected']['productName'])
+        data['wordContext'] = {'objects': data['context']['objects']}
+        effective_facts = [fact for fact in data['context']['facts'] if fact['present'] and not fact['negated']]
+        cp_typed_objects = {fact['objectKey'] for fact in effective_facts
+                            if fact['origin'] == 'JSON' and fact['objectTypes']}
+        approval_types = {kind for fact in effective_facts
+                          if fact['origin'] != 'PDF' or fact['objectKey'] not in cp_typed_objects
+                          for kind in fact['objectTypes']}
+
+        flags = {f['name'] for f in effective_facts if f['value']=='是'}
+        bundle = data['bundle']
+        keys = []
+        for rule in bundle['rules']:
+            applicable_types = rule.get('applicableObjectTypes', ['通用'])
+            must_check = ('有效抵押品存在' in flags and rule['cells'][1]=='押品保管清单及入库信息')
+            if must_check or '通用' in applicable_types or approval_types.intersection(applicable_types):
+                keys.append(rule['ruleKey'])
+        phrase_rules = bundle['phraseLibrary']['rules']
+        out['batches'] = [_refactor_json(keys[i:i + WORD_BATCH_SIZE])
+                          for i in range(0, len(keys), WORD_BATCH_SIZE)]
+        out['answer'] = _refactor_json(dict(
+            approvalObjectTypes=[kind for kind in OBJECT_TYPES if kind in approval_types],
+            wordCandidateCount=len(keys), wordTypeFilteredCount=len(bundle['rules']) - len(keys),
+        ))
+        out['request'] = _refactor_json(dict(
+            businessData=business, approval=data['approval'], checklists=bundle['documents'],
+            rules=bundle['rules'], resolvedContext=data['context'], phraseRules=phrase_rules,
+            categoryCatalog=bundle['categories'], requestedRowKeys=[row['rowKey'] for row in phrase_rules],
+        ))
+    except Exception:
+        out['ok'] = 'no'
+        out['result'], out['callbackResult'] = _refactor_failure(business, '批复结构化或 Word 清单校验失败')
+    out['state'] = _refactor_json(data)
+    return out
+
+
+def handler(params):
+    return dify_main(state=params.get('state'), value=params.get('value'), body=params.get('body'), status=params.get('status'), phrases=params.get('phrases'))
